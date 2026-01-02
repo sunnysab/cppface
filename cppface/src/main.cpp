@@ -20,6 +20,7 @@ struct Options {
     std::string rec_model = "models/insightface-openvino/antelopev2/glintr100.xml";
     std::string pack = "antelopev2";
     float match_thresh = 0.45f;
+    std::string dump_dir;
     int det_w = 640;
     int det_h = 640;
     size_t queue_cap = 5;
@@ -61,6 +62,8 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.det_h = std::stoi(s.substr(pos + 1));
         } else if (arg == "--queue" && need_value(arg)) {
             opt.queue_cap = static_cast<size_t>(std::stoul(argv[++i]));
+        } else if (arg == "--dump-dir" && need_value(arg)) {
+            opt.dump_dir = argv[++i];
         } else if (arg == "--log-level" && need_value(arg)) {
             std::string lvl = argv[++i];
             if (lvl == "debug") spdlog::set_level(spdlog::level::debug);
@@ -97,7 +100,7 @@ struct DetItem {
     int64_t idx;
 };
 
-void process_image(const std::string& path, Engine& engine, const Gallery& gallery, float thresh) {
+void process_image(const std::string& path, Engine& engine, const Gallery& gallery, float thresh, const Options& opt) {
     cv::Mat img = cv::imread(path);
     if (img.empty()) {
         spdlog::error("Failed to read {}", path);
@@ -111,14 +114,26 @@ void process_image(const std::string& path, Engine& engine, const Gallery& galle
         spdlog::warn("No face in {}", path);
         return;
     }
-    // Keep highest-score detection to avoid duplicate logs on single-person images.
-    const FaceDetection* best = &*std::max_element(
-        dets.begin(), dets.end(),
-        [](const FaceDetection& a, const FaceDetection& b) { return a.score < b.score; });
-    std::vector<const FaceDetection*> picks = {best};
+    int face_idx = 0;
+    for (const auto& det : dets) {
+        if (!opt.dump_dir.empty()) {
+            cv::Rect box = det.bbox & cv::Rect2f(0, 0, img.cols, img.rows);
+            if (box.width > 0 && box.height > 0) {
+                cv::Mat crop = img(box).clone();
+                cv::imwrite(opt.dump_dir + "/crop_" + std::to_string(face_idx) + ".jpg", crop);
+            }
+        }
+        cv::Mat aligned = align_face(img, det.kps, 112);
+        if (!opt.dump_dir.empty()) {
+            std::string fname = opt.dump_dir + "/aligned_" + std::to_string(face_idx) + ".jpg";
+            cv::imwrite(fname, aligned);
 
-    for (const auto* det : picks) {
-        cv::Mat aligned = align_face(img, det->kps, 112);
+            cv::Mat vis = img.clone();
+            cv::rectangle(vis, det.bbox, cv::Scalar(0, 255, 0), 2);
+            for (auto& p : det.kps) cv::circle(vis, p, 2, cv::Scalar(0, 0, 255), -1);
+            std::string fvis = opt.dump_dir + "/vis_" + std::to_string(face_idx) + ".jpg";
+            cv::imwrite(fvis, vis);
+        }
         std::array<float, 512> feat{};
         auto t2 = std::chrono::high_resolution_clock::now();
         if (!engine.extract(aligned, feat)) continue;
@@ -126,10 +141,11 @@ void process_image(const std::string& path, Engine& engine, const Gallery& galle
         double rec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
         auto [name, score] = gallery.query(feat, thresh);
         if (!name.empty()) {
-            spdlog::info("[IMG] {} -> {} ({:.3f}) | det {:.1f} ms, rec {:.1f} ms", path, name, score, det_ms, rec_ms);
+            spdlog::info("[IMG] {} face#{} -> {} ({:.3f}) | det {:.1f} ms, rec {:.1f} ms", path, face_idx, name, score, det_ms, rec_ms);
         } else {
-            spdlog::info("[IMG] {} -> unknown (best {:.3f}) | det {:.1f} ms, rec {:.1f} ms", path, score, det_ms, rec_ms);
+            spdlog::info("[IMG] {} face#{} -> unknown (best {:.3f}) | det {:.1f} ms, rec {:.1f} ms", path, face_idx, score, det_ms, rec_ms);
         }
+        face_idx++;
     }
 }
 
@@ -220,7 +236,7 @@ int main(int argc, char** argv) {
     spdlog::info("Gallery size: {}", gallery.size());
 
     for (const auto& img : opt.images) {
-        process_image(img, engine, gallery, opt.match_thresh);
+        process_image(img, engine, gallery, opt.match_thresh, opt);
     }
 
     std::vector<std::thread> workers;

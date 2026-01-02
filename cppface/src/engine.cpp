@@ -7,12 +7,6 @@
 #include <openvino/core/preprocess/pre_post_process.hpp>
 
 namespace {
-std::optional<int> output_index_from_name(const std::string& name) {
-    if (name == "448" || name == "447" || name == "451" || name == "454") return 0;
-    if (name == "471" || name == "470" || name == "474" || name == "477") return 1;
-    if (name == "494" || name == "493" || name == "497" || name == "500") return 2;
-    return std::nullopt;
-}
 } // namespace
 
 Engine::Engine(const std::string& det_model_path,
@@ -80,26 +74,57 @@ std::vector<FaceDetection> Engine::decode_detections(const std::array<ov::Tensor
                                                      float nms_thresh,
                                                      float scale_x,
                                                      float scale_y) const {
+    // SCRFD decode (exactly mirroring InsightFace distance2bbox/kps)
+    static const int strides[3] = {8, 16, 32};
+    const int num_anchors = 2;
     std::vector<FaceDetection> proposals;
+
     for (int s = 0; s < 3; ++s) {
         const float* score_ptr = scores[s].data<const float>();
         const float* bbox_ptr = bboxes[s].data<const float>();
         const float* kps_ptr = kps[s].data<const float>();
-        size_t num = scores[s].get_size();
-        for (size_t i = 0; i < num; ++i) {
-            float sc = score_ptr[i];
+
+        int feat_w = det_width_ / strides[s];
+        int feat_h = det_height_ / strides[s];
+        const int num_anchors = 2;
+        size_t per_level = static_cast<size_t>(feat_w * feat_h);
+        size_t total = scores[s].get_size(); // 2 anchors * h * w
+
+        for (size_t idx = 0; idx < total; ++idx) {
+            float sc = score_ptr[idx];
             if (sc < score_thresh) continue;
+
+            size_t anchor_idx = idx % num_anchors; // 0 or 1
+            size_t loc_idx = idx / num_anchors;
+            int y = static_cast<int>(loc_idx / feat_w);
+            int x = static_cast<int>(loc_idx - y * feat_w);
+
+            // anchor centers = meshgrid * stride; duplicated when num_anchors>1 (already unfolded)
+            float cx = static_cast<float>(x * strides[s]);
+            float cy = static_cast<float>(y * strides[s]);
+
+            // distance2bbox (pred already per-pixel, multiply stride)
+            float l = bbox_ptr[idx * 4 + 0] * strides[s];
+            float t = bbox_ptr[idx * 4 + 1] * strides[s];
+            float r = bbox_ptr[idx * 4 + 2] * strides[s];
+            float b = bbox_ptr[idx * 4 + 3] * strides[s];
+
+            float x1 = cx - l;
+            float y1 = cy - t;
+            float x2 = cx + r;
+            float y2 = cy + b;
+
             FaceDetection det{};
-            float x1 = bbox_ptr[i * 4 + 0] * scale_x;
-            float y1 = bbox_ptr[i * 4 + 1] * scale_y;
-            float x2 = bbox_ptr[i * 4 + 2] * scale_x;
-            float y2 = bbox_ptr[i * 4 + 3] * scale_y;
-            det.bbox = cv::Rect2f(cv::Point2f(x1, y1), cv::Point2f(x2, y2));
+            det.bbox = cv::Rect2f(cv::Point2f(x1 * scale_x, y1 * scale_y),
+                                  cv::Point2f(x2 * scale_x, y2 * scale_y));
             det.score = sc;
+
+            // distance2kps
             for (int k = 0; k < 5; ++k) {
-                float lx = kps_ptr[i * 10 + k * 2 + 0] * scale_x;
-                float ly = kps_ptr[i * 10 + k * 2 + 1] * scale_y;
-                det.kps[k] = cv::Point2f(lx, ly);
+                float dx = kps_ptr[idx * 10 + k * 2 + 0] * strides[s];
+                float dy = kps_ptr[idx * 10 + k * 2 + 1] * strides[s];
+                det.kps[k] = cv::Point2f((cx + dx) * scale_x,
+                                         (cy + dy) * scale_y);
             }
             proposals.push_back(det);
         }
@@ -135,55 +160,65 @@ std::vector<FaceDetection> Engine::detect(const cv::Mat& frame,
                                           float score_thresh,
                                           float nms_thresh) {
     if (frame.empty()) return {};
+    // Letterbox resize keeping aspect ratio (align with InsightFace scrfd.py)
+    float width = static_cast<float>(frame.cols);
+    float height = static_cast<float>(frame.rows);
+    float target_w = static_cast<float>(det_width_);
+    float target_h = static_cast<float>(det_height_);
+
+    float r = std::min(target_w / width, target_h / height);
+    int new_w = static_cast<int>(width * r);
+    int new_h = static_cast<int>(height * r);
+
     cv::Mat resized;
-    cv::resize(frame, resized, cv::Size(det_width_, det_height_));
+    cv::resize(frame, resized, cv::Size(new_w, new_h));
+    cv::Mat det_img(det_height_, det_width_, CV_8UC3, cv::Scalar(0, 0, 0));
+    resized.copyTo(det_img(cv::Rect(0, 0, new_w, new_h)));
 
     ov::Tensor input_tensor(ov::element::u8, {1, static_cast<size_t>(det_height_), static_cast<size_t>(det_width_), 3},
-                            resized.data);
+                            det_img.data);
     det_request_.set_input_tensor(input_tensor);
     det_request_.infer();
 
     std::array<ov::Tensor, 3> score_tensors;
     std::array<ov::Tensor, 3> bbox_tensors;
     std::array<ov::Tensor, 3> kps_tensors;
-    std::array<bool,3> score_filled{false,false,false};
-    std::array<bool,3> bbox_filled{false,false,false};
-    std::array<bool,3> kps_filled{false,false,false};
 
-    auto outputs = det_model_.outputs();
+    auto outputs = det_model_.outputs(); // expected 9
+    if (outputs.size() < 9) {
+        spdlog::error("Unexpected detector outputs size {}", outputs.size());
+        return {};
+    }
+    auto assign_by_name = [&](const std::string& name, const ov::Tensor& t) {
+        if (name == "447") score_tensors[0] = t;
+        else if (name == "451") bbox_tensors[0] = t;
+        else if (name == "454") kps_tensors[0] = t;
+        else if (name == "470") score_tensors[1] = t;
+        else if (name == "474") bbox_tensors[1] = t;
+        else if (name == "477") kps_tensors[1] = t;
+        else if (name == "493") score_tensors[2] = t;
+        else if (name == "497") bbox_tensors[2] = t;
+        else if (name == "500") kps_tensors[2] = t;
+    };
+
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        auto t = det_request_.get_output_tensor(i);
+        auto name = outputs[i].get_any_name();
+        assign_by_name(name, t);
+    }
+
     static bool logged = false;
     if (!logged) {
         std::stringstream ss;
-        ss << "Detector outputs: ";
+        ss << "Detector outputs order: ";
         for (auto& o : outputs) ss << o.get_any_name() << " ";
         spdlog::info(ss.str());
         logged = true;
     }
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        auto name = outputs[i].get_any_name();
-        auto idx = output_index_from_name(name);
-        if (!idx) continue;
-        if (name == "448" || name == "447" || name == "471" || name == "470" || name == "494" || name == "493") {
-            score_tensors[*idx] = det_request_.get_output_tensor(i);
-            score_filled[*idx] = true;
-        } else if (name == "451" || name == "474" || name == "497") {
-            bbox_tensors[*idx] = det_request_.get_output_tensor(i);
-            bbox_filled[*idx] = true;
-        } else if (name == "454" || name == "477" || name == "500") {
-            kps_tensors[*idx] = det_request_.get_output_tensor(i);
-            kps_filled[*idx] = true;
-        }
-    }
 
-    for (int i = 0; i < 3; ++i) {
-        if (!score_filled[i] || !bbox_filled[i] || !kps_filled[i]) {
-            spdlog::error("Detector output missing for stride {}", i);
-            return {};
-        }
-    }
-
-    float scale_x = static_cast<float>(frame.cols) / static_cast<float>(det_width_);
-    float scale_y = static_cast<float>(frame.rows) / static_cast<float>(det_height_);
+    float final_scale = 1.0f / r; // same scale for x/y
+    float scale_x = final_scale;
+    float scale_y = final_scale;
 
     return decode_detections(score_tensors, bbox_tensors, kps_tensors,
                              score_thresh, nms_thresh, scale_x, scale_y);
