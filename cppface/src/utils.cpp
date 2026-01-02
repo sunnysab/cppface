@@ -10,19 +10,13 @@ cv::Mat align_face(const cv::Mat& frame,
     float min_side = std::min({frame.cols, frame.rows});
     if (min_side < 20) return {};
 
-    const float scale = output_size / 112.0f;
-    std::array<cv::Point2f, 3> src_tri = {
-        landmarks[0], // left eye
-        landmarks[1], // right eye
-        (landmarks[3] + landmarks[4]) * 0.5f // mouth center
-    };
-    std::array<cv::Point2f, 3> dst_tri = {
-        kReferenceLandmarks[0] * scale,
-        kReferenceLandmarks[1] * scale,
-        (kReferenceLandmarks[3] + kReferenceLandmarks[4]) * (0.5f * scale)
-    };
+    std::vector<cv::Point2f> src_pts(landmarks.begin(), landmarks.end());
+    std::vector<cv::Point2f> dst_pts;
+    dst_pts.reserve(5);
+    float scale = output_size / 112.0f;
+    for (const auto& p : kReferenceLandmarks) dst_pts.push_back(p * scale);
 
-    cv::Mat affine = cv::getAffineTransform(src_tri.data(), dst_tri.data());
+    cv::Mat affine = cv::estimateAffinePartial2D(src_pts, dst_pts, cv::noArray(), cv::LMEDS);
     if (affine.empty()) return {};
     cv::Mat aligned;
     cv::warpAffine(frame, aligned, affine, cv::Size(output_size, output_size), cv::INTER_LINEAR);

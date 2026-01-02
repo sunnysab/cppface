@@ -32,9 +32,11 @@ void ModelContext::build_detector(const std::string& model_path, const std::stri
         .scale({128.0f, 128.0f, 128.0f});
     ppp.input().model().set_layout("NCHW");
     auto processed = ppp.build();
-    det_model_ = core_.compile_model(
-        processed, device,
-        {ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT)});
+    ov::AnyMap cfg;
+    cfg[ov::hint::performance_mode.name()] = ov::hint::PerformanceMode::THROUGHPUT;
+    cfg[ov::inference_num_threads.name()] = 1;
+    cfg[ov::num_streams.name()] = 1;
+    det_model_ = core_.compile_model(processed, device, cfg);
 
     auto outputs = det_model_.outputs();
     for (size_t i = 0; i < outputs.size(); ++i) {
@@ -110,9 +112,11 @@ void ModelContext::build_recognizer(const std::string& model_path, const std::st
         .scale({128.0f, 128.0f, 128.0f});
     ppp.input().model().set_layout("NCHW");
     auto processed = ppp.build();
-    rec_model_ = core_.compile_model(
-        processed, device,
-        {ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT)});
+    ov::AnyMap cfg;
+    cfg[ov::hint::performance_mode.name()] = ov::hint::PerformanceMode::THROUGHPUT;
+    cfg[ov::inference_num_threads.name()] = 1;
+    cfg[ov::num_streams.name()] = 1;
+    rec_model_ = core_.compile_model(processed, device, cfg);
     spdlog::info("Recognizer loaded: {}", model_path);
 }
 

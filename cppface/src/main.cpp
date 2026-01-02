@@ -249,7 +249,11 @@ void run_stream(const std::string& uri,
     cv::VideoCapture cap;
     auto reopen = [&]() -> bool {
         if (cap.isOpened()) cap.release();
-        return cap.open(uri);
+        bool ok = cap.open(uri);
+        if (ok && kind == "rtsp") {
+            cap.set(cv::CAP_PROP_BUFFERSIZE, 1);
+        }
+        return ok;
     };
 
     bool is_rtsp = (kind == "rtsp");

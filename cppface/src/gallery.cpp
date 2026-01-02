@@ -21,6 +21,7 @@ bool Gallery::load_or_build(const std::string& faces_dir,
     if (fs::exists(feature_bin_path) && load_bin(feature_bin_path)) {
         spdlog::info("Loaded gallery from {}", feature_bin_path);
         rebuild_feature_mat();
+        pending_save_ = 0;
         return true;
     }
     spdlog::warn("Failed to load {}, rebuilding from {}", feature_bin_path, faces_dir);
@@ -139,6 +140,7 @@ bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
         spdlog::info("Enrolled {}", p.path().filename().string());
     }
     rebuild_feature_mat();
+    pending_save_ = 0;
     return !entries_.empty();
 }
 
@@ -148,10 +150,19 @@ bool Gallery::add_entry(const std::string& name,
                         const std::string& bin_path) {
     std::lock_guard<std::mutex> lock(mtx_);
     entries_.push_back(GalleryEntry{name, feat});
-    rebuild_feature_mat();
+    cv::Mat new_row(1, 512, CV_32F, const_cast<float*>(feat.data()));
+    if (feature_mat_.empty()) {
+        feature_mat_ = new_row.clone();
+    } else {
+        cv::vconcat(feature_mat_, new_row, feature_mat_);
+    }
     if (persist) {
-        const std::string& path = !bin_path.empty() ? bin_path : feature_bin_path_;
-        if (!path.empty()) save_bin(path);
+        pending_save_++;
+        if (pending_save_ >= 50) {
+            const std::string& path = !bin_path.empty() ? bin_path : feature_bin_path_;
+            if (!path.empty()) save_bin(path);
+            pending_save_ = 0;
+        }
     }
     return true;
 }
