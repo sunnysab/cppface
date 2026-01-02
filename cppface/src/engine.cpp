@@ -281,7 +281,14 @@ std::vector<FaceDetection> Engine::detect(const cv::Mat& frame,
         }
         spdlog::info("Detect dbg frame {} -> {} faces, max score {:.3f}", f, dets.size(), max_score);
     }
-    return dets;
+    // Filter tiny/invalid boxes
+    std::vector<FaceDetection> filtered;
+    filtered.reserve(dets.size());
+    for (auto& d : dets) {
+        if (d.bbox.width <= 20 || d.bbox.height <= 20) continue;
+        filtered.push_back(std::move(d));
+    }
+    return filtered;
 }
 
 bool Engine::extract(const cv::Mat& aligned_face, std::array<float, 512>& feature) {

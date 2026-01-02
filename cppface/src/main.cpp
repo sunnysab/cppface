@@ -324,7 +324,7 @@ void run_stream(const std::string& uri,
         while (true) {
             auto item = frame_q.pop(stop_capture);
             if (!item) break;
-            auto dets = engine.detect(item->frame, 0.5f, 0.45f);
+            auto dets = engine.detect(item->frame, 0.6f, 0.45f);
             if (!dets.empty() && !opt.image_log_dir.empty()) {
                 std::filesystem::create_directories(opt.image_log_dir);
                 std::string fname = opt.image_log_dir + "/" + stream_name + "_f" + std::to_string(item->idx) + ".jpg";
