@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <thread>
 #include <unordered_map>
+#include <map>
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/basic_file_sink.h>
@@ -94,6 +95,18 @@ float sharpness_score(const cv::Mat& bgr) {
     cv::Scalar mean, stddev;
     cv::meanStdDev(lap, mean, stddev);
     return static_cast<float>(stddev[0] * stddev[0]);
+}
+
+float iou_rect(const cv::Rect2f& a, const cv::Rect2f& b) {
+    float xx1 = std::max(a.x, b.x);
+    float yy1 = std::max(a.y, b.y);
+    float xx2 = std::min(a.br().x, b.br().x);
+    float yy2 = std::min(a.br().y, b.br().y);
+    float w = std::max(0.0f, xx2 - xx1);
+    float h = std::max(0.0f, yy2 - yy1);
+    float inter = w * h;
+    float u = a.area() + b.area() - inter + 1e-6f;
+    return inter / u;
 }
 
 bool parse_args(int argc, char** argv, Options& opt) {
@@ -291,6 +304,10 @@ void run_stream(const std::string& uri,
     std::atomic<uint64_t> produced{0}, detected{0}, faces_done{0};
     std::atomic<uint64_t> kept_faces{0};
     std::atomic<uint64_t> dropped_read{0}, dropped_det{0};
+    std::map<int, cv::Rect2f> tracks;
+    std::map<int, std::chrono::steady_clock::time_point> track_timestamps;
+    std::map<int, float> best_scores;
+    int next_track_id = 1;
 
     double total_frames = (kind == "video") ? cap.get(cv::CAP_PROP_FRAME_COUNT) : 0.0;
     std::atomic<int> last_progress{-1};
@@ -360,14 +377,58 @@ void run_stream(const std::string& uri,
             if (!dets.empty()) {
                 std::vector<FaceDetection> good_dets;
                 good_dets.reserve(dets.size());
+
+                // IOU tracker assign IDs
                 for (auto& det : dets) {
+                    int matched_id = -1;
+                    float best_iou = 0.0f;
+                    for (const auto& kv : tracks) {
+                        float iou = iou_rect(det.bbox, kv.second);
+                        if (iou > 0.3f && iou > best_iou) {
+                            best_iou = iou;
+                            matched_id = kv.first;
+                        }
+                    }
+                    if (matched_id == -1) {
+                        matched_id = next_track_id++;
+                    }
+                    tracks[matched_id] = det.bbox;
+                    track_timestamps[matched_id] = now;
+
+                    // quality = sharpness * (1 + area_norm)
                     cv::Rect box = det.bbox & cv::Rect2f(0, 0, item->frame.cols, item->frame.rows);
                     if (box.width <= 0 || box.height <= 0) continue;
                     cv::Mat roi = item->frame(box);
                     float sharp = sharpness_score(roi);
-                    if (sharp < quality_thresh) continue;
-                    good_dets.push_back(det);
+                    float area_norm = (box.area()) / static_cast<float>(item->frame.cols * item->frame.rows + 1e-6f);
+                    float quality = sharp * (1.0f + area_norm * 2.0f);
+
+                    float prev_best = best_scores.count(matched_id) ? best_scores[matched_id] : 0.0f;
+                    bool push = false;
+                    if (prev_best == 0.0f) {
+                        if (quality >= quality_thresh) push = true;
+                    } else if (quality > prev_best * 1.2f) {
+                        push = true;
+                    }
+                    if (push) {
+                        best_scores[matched_id] = quality;
+                        good_dets.push_back(det);
+                    }
                 }
+
+                // cleanup stale tracks
+                const auto stale_cut = now - std::chrono::seconds(2);
+                for (auto it = track_timestamps.begin(); it != track_timestamps.end(); ) {
+                    if (it->second < stale_cut) {
+                        int id = it->first;
+                        tracks.erase(id);
+                        best_scores.erase(id);
+                        it = track_timestamps.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+
                 if (!good_dets.empty()) {
                     if (!opt.image_log_dir.empty()) {
                         std::filesystem::create_directories(opt.image_log_dir);
