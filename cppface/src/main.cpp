@@ -1,14 +1,18 @@
 #include "engine.hpp"
 #include "gallery.hpp"
+#include "db.hpp"
 #include "utils.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
+#include <ctime>
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <filesystem>
 #include <thread>
 
 #include <spdlog/spdlog.h>
@@ -17,7 +21,8 @@
 struct Options {
     std::vector<std::string> images;
     std::vector<std::string> videos;
-    std::vector<std::string> rtsps;
+    struct RtspEntry { std::string name; std::string uri; };
+    std::vector<RtspEntry> rtsps;
     std::string faces_dir = "faces";
     std::string feature_bin = "faces/features.bin";
     std::string det_model = "models/insightface-openvino/antelopev2/scrfd_10g_bnkps.xml";
@@ -28,7 +33,40 @@ struct Options {
     int det_w = 640;
     int det_h = 640;
     size_t queue_cap = 5;
+    std::string rtsp_config;
+    std::string db_path = "faces/events.db";
 };
+
+bool load_rtsp_config(const std::string& path, std::vector<Options::RtspEntry>& out) {
+    std::ifstream fin(path);
+    if (!fin) {
+        spdlog::error("Failed to open rtsp config {}", path);
+        return false;
+    }
+    std::string line;
+    size_t added = 0;
+    while (std::getline(fin, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        std::string name, uri;
+        if (line.find(',') != std::string::npos) {
+            auto pos = line.find(',');
+            name = line.substr(0, pos);
+            uri = line.substr(pos + 1);
+        } else if (line.find('=') != std::string::npos) {
+            auto pos = line.find('=');
+            name = line.substr(0, pos);
+            uri = line.substr(pos + 1);
+        } else {
+            iss >> name >> uri;
+        }
+        if (name.empty() || uri.empty()) continue;
+        out.push_back(Options::RtspEntry{name, uri});
+        added++;
+    }
+    spdlog::info("Loaded {} RTSP entries from {}", added, path);
+    return added > 0;
+}
 
 bool parse_args(int argc, char** argv, Options& opt) {
     for (int i = 1; i < argc; ++i) {
@@ -45,7 +83,10 @@ bool parse_args(int argc, char** argv, Options& opt) {
         } else if (arg == "--video" && need_value(arg)) {
             opt.videos.push_back(argv[++i]);
         } else if (arg == "--rtsp" && need_value(arg)) {
-            opt.rtsps.push_back(argv[++i]);
+            std::string uri = argv[++i];
+            opt.rtsps.push_back(Options::RtspEntry{uri, uri});
+        } else if (arg == "--rtsp-config" && need_value(arg)) {
+            opt.rtsp_config = argv[++i];
         } else if (arg == "--faces" && need_value(arg)) {
             opt.faces_dir = argv[++i];
             opt.feature_bin = opt.faces_dir + "/features.bin";
@@ -68,6 +109,8 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.queue_cap = static_cast<size_t>(std::stoul(argv[++i]));
         } else if (arg == "--dump-dir" && need_value(arg)) {
             opt.dump_dir = argv[++i];
+        } else if (arg == "--db" && need_value(arg)) {
+            opt.db_path = argv[++i];
         } else if (arg == "--log-level" && need_value(arg)) {
             std::string lvl = argv[++i];
             if (lvl == "debug") spdlog::set_level(spdlog::level::debug);
@@ -78,6 +121,8 @@ bool parse_args(int argc, char** argv, Options& opt) {
             std::cout << "monitor --image path --video path --rtsp url\n"
                          "Options:\n"
                          "  --faces DIR         Faces directory (default faces)\n"
+                         "  --rtsp-config PATH  Text file with 'name uri' per line\n"
+                         "  --db PATH           SQLite database path (default faces/events.db)\n"
                          "  --pack NAME         Model pack: antelopev2 | buffalo_l (sets det/rec)\n"
                          "  --det-model PATH    Detector model xml\n"
                          "  --rec-model PATH    Recognition model xml\n"
@@ -90,6 +135,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
             return false;
         }
     }
+    if (!opt.rtsp_config.empty()) load_rtsp_config(opt.rtsp_config, opt.rtsps);
     return !(opt.images.empty() && opt.videos.empty() && opt.rtsps.empty());
 }
 
@@ -153,11 +199,21 @@ void process_image(const std::string& path, Engine& engine, const Gallery& galle
     }
 }
 
+std::string now_iso8601() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S%z", std::localtime(&t));
+    return std::string(buf);
+}
+
 void run_stream(const std::string& uri,
+                const std::string& stream_name,
                 const std::string& kind,
-                const Gallery& gallery,
+                Gallery& gallery,
                 const Options& opt,
-                const std::shared_ptr<ModelContext>& ctx) {
+                const std::shared_ptr<ModelContext>& ctx,
+                const std::shared_ptr<EventDB>& db) {
     Engine engine(ctx);
     cv::VideoCapture cap;
     auto reopen = [&]() -> bool {
@@ -226,6 +282,7 @@ void run_stream(const std::string& uri,
         det_q.notify();
     });
 
+    static std::atomic<uint64_t> unknown_counter{1};
     std::thread recognizer([&] {
         while (true) {
             auto item = det_q.pop(stop_detect);
@@ -235,8 +292,21 @@ void run_stream(const std::string& uri,
                 std::array<float, 512> feat{};
                 if (!engine.extract(aligned, feat)) continue;
                 auto [name, score] = gallery.query(feat, opt.match_thresh);
-                if (!name.empty()) {
-                    spdlog::info("[{}:{}] frame {} -> {} ({:.3f})", kind, uri, item->idx, name, score);
+
+                std::string image_path;
+                if (name.empty()) {
+                    uint64_t id = unknown_counter.fetch_add(1);
+                    name = "unknown_" + std::to_string(id);
+                    image_path = opt.faces_dir + "/" + name + ".jpg";
+                    if (!aligned.empty()) cv::imwrite(image_path, aligned);
+                    gallery.add_entry(name, feat, true, opt.feature_bin);
+                    spdlog::info("[{}:{}] frame {} -> new {} (score {:.3f})", kind, stream_name, item->idx, name, score);
+                } else if (kind == "rtsp") {
+                    spdlog::info("[{}:{}] frame {} -> {} ({:.3f})", kind, stream_name, item->idx, name, score);
+                }
+
+                if (db) {
+                    db->log_event(name, stream_name, image_path, now_iso8601());
                 }
             }
         }
@@ -270,6 +340,7 @@ int main(int argc, char** argv) {
     }
     // Keep per-pack feature cache to avoid mixing embeddings across model pairs.
     opt.feature_bin = opt.faces_dir + "/features_" + opt.pack + ".bin";
+    std::filesystem::create_directories(opt.faces_dir);
 
     auto model_ctx = std::make_shared<ModelContext>(opt.det_model, opt.rec_model, "CPU", opt.det_w, opt.det_h);
     Engine engine(model_ctx);
@@ -278,6 +349,9 @@ int main(int argc, char** argv) {
         spdlog::error("Failed to load or build gallery.");
         return 1;
     }
+    std::filesystem::create_directories(opt.faces_dir);
+    auto event_db = std::make_shared<EventDB>();
+    event_db->open(opt.db_path);
     spdlog::info("Gallery size: {}", gallery.size());
 
     for (const auto& img : opt.images) {
@@ -285,11 +359,11 @@ int main(int argc, char** argv) {
     }
 
     std::vector<std::thread> workers;
-    for (const auto& url : opt.rtsps) {
-        workers.emplace_back([&, url] { run_stream(url, "rtsp", gallery, opt, model_ctx); });
+    for (const auto& rt : opt.rtsps) {
+        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db); });
     }
     for (const auto& vid : opt.videos) {
-        workers.emplace_back([&, vid] { run_stream(vid, "video", gallery, opt, model_ctx); });
+        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db); });
     }
 
     for (auto& th : workers) th.join();

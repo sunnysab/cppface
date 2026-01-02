@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <spdlog/spdlog.h>
 
 namespace fs = std::filesystem;
@@ -16,6 +17,7 @@ constexpr uint32_t kVersion = 1;
 bool Gallery::load_or_build(const std::string& faces_dir,
                             const std::string& feature_bin_path,
                             Engine& engine) {
+    feature_bin_path_ = feature_bin_path;
     if (fs::exists(feature_bin_path) && load_bin(feature_bin_path)) {
         spdlog::info("Loaded gallery from {}", feature_bin_path);
         rebuild_feature_mat();
@@ -30,6 +32,7 @@ bool Gallery::load_or_build(const std::string& faces_dir,
 
 std::pair<std::string, float> Gallery::query(const std::array<float, 512>& feat,
                                              float threshold) const {
+    std::lock_guard<std::mutex> lock(mtx_);
     if (!feature_mat_.empty()) {
         cv::Mat query_vec(512, 1, CV_32F, const_cast<float*>(feat.data()));
         cv::Mat scores = feature_mat_ * query_vec; // [N,1]
@@ -102,6 +105,7 @@ bool Gallery::save_bin(const std::string& path) const {
 }
 
 bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
+    std::lock_guard<std::mutex> lock(mtx_);
     entries_.clear();
     if (!fs::exists(faces_dir)) {
         spdlog::error("Faces directory not found: {}", faces_dir);
@@ -136,6 +140,20 @@ bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
     }
     rebuild_feature_mat();
     return !entries_.empty();
+}
+
+bool Gallery::add_entry(const std::string& name,
+                        const std::array<float, 512>& feat,
+                        bool persist,
+                        const std::string& bin_path) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    entries_.push_back(GalleryEntry{name, feat});
+    rebuild_feature_mat();
+    if (persist) {
+        const std::string& path = !bin_path.empty() ? bin_path : feature_bin_path_;
+        if (!path.empty()) save_bin(path);
+    }
+    return true;
 }
 
 void Gallery::rebuild_feature_mat() {

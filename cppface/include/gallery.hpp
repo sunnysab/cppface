@@ -5,6 +5,7 @@
 #include "engine.hpp"
 #include <array>
 #include <opencv2/core.hpp>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +25,10 @@ public:
                                         float threshold) const;
 
     size_t size() const { return entries_.size(); }
+    bool add_entry(const std::string& name,
+                   const std::array<float, 512>& feat,
+                   bool persist = false,
+                   const std::string& bin_path = "");
 
 private:
     bool load_bin(const std::string& path);
@@ -33,4 +38,6 @@ private:
 
     std::vector<GalleryEntry> entries_;
     cv::Mat feature_mat_; // rows = entries, cols = 512 (float32)
+    std::string feature_bin_path_;
+    mutable std::mutex mtx_;
 };

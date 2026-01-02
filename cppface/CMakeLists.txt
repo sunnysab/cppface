@@ -9,15 +9,17 @@ set(CMAKE_BUILD_TYPE Release)
 find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio calib3d)
 find_package(spdlog REQUIRED)
+find_package(SQLite3 REQUIRED)
 
 add_executable(monitor
     src/main.cpp
     src/engine.cpp
     src/gallery.cpp
     src/utils.cpp
+    src/db.cpp
 )
 
 target_include_directories(monitor PRIVATE include)
-target_link_libraries(monitor PRIVATE openvino::runtime ${OpenCV_LIBS} spdlog::spdlog)
+target_link_libraries(monitor PRIVATE openvino::runtime ${OpenCV_LIBS} spdlog::spdlog SQLite::SQLite3)
 
 target_compile_definitions(monitor PRIVATE SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO)
