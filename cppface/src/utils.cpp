@@ -10,9 +10,19 @@ cv::Mat align_face(const cv::Mat& frame,
     float min_side = std::min({frame.cols, frame.rows});
     if (min_side < 20) return {};
 
-    std::vector<cv::Point2f> src_pts(landmarks.begin(), landmarks.end());
-    std::vector<cv::Point2f> dst_pts(kReferenceLandmarks.begin(), kReferenceLandmarks.end());
-    cv::Mat affine = cv::estimateAffinePartial2D(src_pts, dst_pts, cv::noArray(), cv::LMEDS);
+    const float scale = output_size / 112.0f;
+    std::array<cv::Point2f, 3> src_tri = {
+        landmarks[0], // left eye
+        landmarks[1], // right eye
+        (landmarks[3] + landmarks[4]) * 0.5f // mouth center
+    };
+    std::array<cv::Point2f, 3> dst_tri = {
+        kReferenceLandmarks[0] * scale,
+        kReferenceLandmarks[1] * scale,
+        (kReferenceLandmarks[3] + kReferenceLandmarks[4]) * (0.5f * scale)
+    };
+
+    cv::Mat affine = cv::getAffineTransform(src_tri.data(), dst_tri.data());
     if (affine.empty()) return {};
     cv::Mat aligned;
     cv::warpAffine(frame, aligned, affine, cv::Size(output_size, output_size), cv::INTER_LINEAR);
@@ -23,7 +33,8 @@ void l2_normalize(std::array<float, 512>& feat) {
     float sum = 0.0f;
     for (float v : feat) sum += v * v;
     float norm = std::sqrt(std::max(sum, 1e-12f));
-    for (float& v : feat) v /= norm;
+    float inv = norm > 0.0f ? 1.0f / norm : 0.0f;
+    for (float& v : feat) v *= inv;
 }
 
 float cosine_similarity(const std::array<float, 512>& a,

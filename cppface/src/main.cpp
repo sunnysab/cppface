@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <thread>
 
@@ -152,8 +153,9 @@ void process_image(const std::string& path, Engine& engine, const Gallery& galle
 void run_stream(const std::string& uri,
                 const std::string& kind,
                 const Gallery& gallery,
-                const Options& opt) {
-    Engine engine(opt.det_model, opt.rec_model, "CPU", opt.det_w, opt.det_h);
+                const Options& opt,
+                const std::shared_ptr<ModelContext>& ctx) {
+    Engine engine(ctx);
     cv::VideoCapture cap(uri);
     if (!cap.isOpened()) {
         spdlog::error("Failed to open {}", uri);
@@ -168,6 +170,7 @@ void run_stream(const std::string& uri,
     std::thread producer([&] {
         int64_t idx = 0;
         cv::Mat frame;
+        cap.
         while (cap.read(frame)) {
             frame_q.push_drop(FrameItem{frame.clone(), idx++});
         }
@@ -227,7 +230,8 @@ int main(int argc, char** argv) {
     // Keep per-pack feature cache to avoid mixing embeddings across model pairs.
     opt.feature_bin = opt.faces_dir + "/features_" + opt.pack + ".bin";
 
-    Engine engine(opt.det_model, opt.rec_model, "CPU", opt.det_w, opt.det_h);
+    auto model_ctx = std::make_shared<ModelContext>(opt.det_model, opt.rec_model, "CPU", opt.det_w, opt.det_h);
+    Engine engine(model_ctx);
     Gallery gallery;
     if (!gallery.load_or_build(opt.faces_dir, opt.feature_bin, engine)) {
         spdlog::error("Failed to load or build gallery.");
@@ -241,10 +245,10 @@ int main(int argc, char** argv) {
 
     std::vector<std::thread> workers;
     for (const auto& url : opt.rtsps) {
-        workers.emplace_back([&, url] { run_stream(url, "rtsp", gallery, opt); });
+        workers.emplace_back([&, url] { run_stream(url, "rtsp", gallery, opt, model_ctx); });
     }
     for (const auto& vid : opt.videos) {
-        workers.emplace_back([&, vid] { run_stream(vid, "video", gallery, opt); });
+        workers.emplace_back([&, vid] { run_stream(vid, "video", gallery, opt, model_ctx); });
     }
 
     for (auto& th : workers) th.join();

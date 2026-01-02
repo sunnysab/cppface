@@ -5,6 +5,8 @@
 #include <array>
 #include <opencv2/opencv.hpp>
 #include <openvino/openvino.hpp>
+#include <memory>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -14,13 +16,45 @@ struct FaceDetection {
     float score;
 };
 
+struct ModelContext {
+    struct DetectorPorts {
+        std::array<size_t, 3> score = {std::numeric_limits<size_t>::max(),
+                                       std::numeric_limits<size_t>::max(),
+                                       std::numeric_limits<size_t>::max()};
+        std::array<size_t, 3> bbox = {std::numeric_limits<size_t>::max(),
+                                      std::numeric_limits<size_t>::max(),
+                                      std::numeric_limits<size_t>::max()};
+        std::array<size_t, 3> kps = {std::numeric_limits<size_t>::max(),
+                                     std::numeric_limits<size_t>::max(),
+                                     std::numeric_limits<size_t>::max()};
+    };
+
+    ModelContext(const std::string& det_model_path,
+                 const std::string& rec_model_path,
+                 const std::string& device,
+                 int det_width,
+                 int det_height);
+
+    const ov::CompiledModel& det_model() const { return det_model_; }
+    const ov::CompiledModel& rec_model() const { return rec_model_; }
+    const DetectorPorts& det_ports() const { return det_ports_; }
+    int det_width() const { return det_width_; }
+    int det_height() const { return det_height_; }
+
+private:
+    void build_detector(const std::string& model_path, const std::string& device);
+    void build_recognizer(const std::string& model_path, const std::string& device);
+    DetectorPorts det_ports_;
+    ov::Core core_;
+    ov::CompiledModel det_model_;
+    ov::CompiledModel rec_model_;
+    int det_width_;
+    int det_height_;
+};
+
 class Engine {
 public:
-    Engine(const std::string& det_model_path,
-           const std::string& rec_model_path,
-           const std::string& device = "CPU",
-           int det_width = 640,
-           int det_height = 640);
+    explicit Engine(std::shared_ptr<ModelContext> ctx);
 
     std::vector<FaceDetection> detect(const cv::Mat& frame,
                                       float score_thresh = 0.5f,
@@ -32,9 +66,6 @@ public:
     int embedding_dim() const { return 512; }
 
 private:
-    void build_detector(const std::string& model_path);
-    void build_recognizer(const std::string& model_path);
-
     std::vector<FaceDetection> decode_detections(const std::array<ov::Tensor, 3>& scores,
                                                  const std::array<ov::Tensor, 3>& bboxes,
                                                  const std::array<ov::Tensor, 3>& kps,
@@ -43,12 +74,8 @@ private:
                                                  float scale_x,
                                                  float scale_y) const;
 
-    ov::Core core_;
-    ov::CompiledModel det_model_;
-    ov::CompiledModel rec_model_;
+    std::shared_ptr<ModelContext> ctx_;
     ov::InferRequest det_request_;
     ov::InferRequest rec_request_;
-    std::string device_;
-    int det_width_;
-    int det_height_;
+    cv::Mat det_img_;
 };

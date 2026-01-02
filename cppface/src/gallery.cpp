@@ -18,27 +18,42 @@ bool Gallery::load_or_build(const std::string& faces_dir,
                             Engine& engine) {
     if (fs::exists(feature_bin_path) && load_bin(feature_bin_path)) {
         spdlog::info("Loaded gallery from {}", feature_bin_path);
+        rebuild_feature_mat();
         return true;
     }
     spdlog::warn("Failed to load {}, rebuilding from {}", feature_bin_path, faces_dir);
     if (!build_from_dir(faces_dir, engine)) return false;
     save_bin(feature_bin_path);
+    rebuild_feature_mat();
     return true;
 }
 
 std::pair<std::string, float> Gallery::query(const std::array<float, 512>& feat,
                                              float threshold) const {
-    float best = -1.0f;
-    std::string best_name;
-    for (const auto& e : entries_) {
-        float sim = cosine_similarity(feat, e.feature);
-        if (sim > best) {
-            best = sim;
-            best_name = e.name;
+    if (!feature_mat_.empty()) {
+        cv::Mat query_vec(512, 1, CV_32F, const_cast<float*>(feat.data()));
+        cv::Mat scores = feature_mat_ * query_vec; // [N,1]
+        double max_val = -1.0;
+        int max_idx[2] = {-1, -1};
+        cv::minMaxIdx(scores, nullptr, &max_val, nullptr, max_idx);
+        if (max_idx[0] >= 0 && static_cast<size_t>(max_idx[0]) < entries_.size() &&
+            static_cast<float>(max_val) >= threshold) {
+            return {entries_[static_cast<size_t>(max_idx[0])].name, static_cast<float>(max_val)};
         }
+        return {"", static_cast<float>(max_val)};
+    } else {
+        float best = -1.0f;
+        std::string best_name;
+        for (const auto& e : entries_) {
+            float sim = cosine_similarity(feat, e.feature);
+            if (sim > best) {
+                best = sim;
+                best_name = e.name;
+            }
+        }
+        if (best >= threshold) return {best_name, best};
+        return {"", best};
     }
-    if (best >= threshold) return {best_name, best};
-    return {"", best};
 }
 
 bool Gallery::load_bin(const std::string& path) {
@@ -119,5 +134,19 @@ bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
         entries_.push_back(GalleryEntry{std::move(name), feat});
         spdlog::info("Enrolled {}", p.path().filename().string());
     }
+    rebuild_feature_mat();
     return !entries_.empty();
+}
+
+void Gallery::rebuild_feature_mat() {
+    if (entries_.empty()) {
+        feature_mat_.release();
+        return;
+    }
+    feature_mat_.create(static_cast<int>(entries_.size()), 512, CV_32F);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        std::memcpy(feature_mat_.ptr<float>(static_cast<int>(i)),
+                    entries_[i].feature.data(),
+                    sizeof(float) * 512);
+    }
 }

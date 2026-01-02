@@ -4,6 +4,7 @@
 
 #include "engine.hpp"
 #include <array>
+#include <opencv2/core.hpp>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +29,8 @@ private:
     bool load_bin(const std::string& path);
     bool save_bin(const std::string& path) const;
     bool build_from_dir(const std::string& faces_dir, Engine& engine);
+    void rebuild_feature_mat();
 
     std::vector<GalleryEntry> entries_;
+    cv::Mat feature_mat_; // rows = entries, cols = 512 (float32)
 };
