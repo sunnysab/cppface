@@ -206,7 +206,16 @@ std::vector<FaceDetection> Engine::decode_detections(const std::array<ov::Tensor
                 break;
             }
         }
-        if (keep) final_dets.push_back(det);
+        if (!keep) continue;
+
+        // Aspect ratio and min-size filtering to suppress flat/skinny false positives.
+        float w = det.bbox.width;
+        float h = det.bbox.height;
+        if (w < 40.0f || h < 40.0f) continue;
+        float ratio = h / (w + 1e-6f);
+        if (ratio < 0.75f || ratio > 2.0f) continue;
+
+        final_dets.push_back(det);
     }
     return final_dets;
 }
