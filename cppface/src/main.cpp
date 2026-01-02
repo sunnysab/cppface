@@ -22,7 +22,7 @@
 struct Options {
     std::vector<std::string> images;
     std::vector<std::string> videos;
-    struct RtspEntry { std::string name; std::string uri; };
+    struct RtspEntry { std::string name; std::string uri; int x = 0; int y = 0; int w = 0; int h = 0; };
     std::vector<RtspEntry> rtsps;
     std::string faces_dir = "faces";
     std::string feature_bin = "faces/features.bin";
@@ -49,21 +49,13 @@ bool load_rtsp_config(const std::string& path, std::vector<Options::RtspEntry>& 
     size_t added = 0;
     while (std::getline(fin, line)) {
         if (line.empty() || line[0] == '#') continue;
+        // replace commas with spaces for easy tokenizing
+        std::replace(line.begin(), line.end(), ',', ' ');
         std::istringstream iss(line);
-        std::string name, uri;
-        if (line.find(',') != std::string::npos) {
-            auto pos = line.find(',');
-            name = line.substr(0, pos);
-            uri = line.substr(pos + 1);
-        } else if (line.find('=') != std::string::npos) {
-            auto pos = line.find('=');
-            name = line.substr(0, pos);
-            uri = line.substr(pos + 1);
-        } else {
-            iss >> name >> uri;
-        }
-        if (name.empty() || uri.empty()) continue;
-        out.push_back(Options::RtspEntry{name, uri});
+        Options::RtspEntry e;
+        iss >> e.name >> e.uri >> e.x >> e.y >> e.w >> e.h;
+        if (e.name.empty() || e.uri.empty()) continue;
+        out.push_back(e);
         added++;
     }
     spdlog::info("Loaded {} RTSP entries from {}", added, path);
@@ -155,7 +147,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
             std::cout << "monitor --image path --video path --rtsp url\n"
                          "Options:\n"
                          "  --faces DIR         Faces directory (default faces)\n"
-                         "  --rtsp-config PATH  Text file with 'name uri' per line\n"
+                         "  --rtsp-config PATH  Text file with 'name uri [x y w h]' per line\n"
                          "  --db PATH           SQLite database path (default faces/events.db)\n"
                          "  --image-log DIR     Save full frames with detections (default image-log)\n"
                          "  --pack NAME         Model pack: antelopev2 | buffalo_l (sets det/rec)\n"
@@ -251,7 +243,8 @@ void run_stream(const std::string& uri,
                 const std::shared_ptr<EventDB>& db,
                 std::atomic<uint64_t>& unknown_counter,
                 std::unordered_map<std::string, float>& best_sharpness,
-                std::mutex& best_mtx) {
+                std::mutex& best_mtx,
+                const Options::RtspEntry* roi_cfg) {
     Engine engine(ctx);
     cv::VideoCapture cap;
     auto reopen = [&]() -> bool {
@@ -295,6 +288,13 @@ void run_stream(const std::string& uri,
             }
 
             if (cap.read(frame)) {
+                if (roi_cfg && roi_cfg->w > 0 && roi_cfg->h > 0) {
+                    cv::Rect roi(roi_cfg->x, roi_cfg->y, roi_cfg->w, roi_cfg->h);
+                    roi &= cv::Rect(0, 0, frame.cols, frame.rows);
+                    if (roi.width > 0 && roi.height > 0) {
+                        frame = frame(roi).clone();
+                    }
+                }
                 frame_q.push_drop(FrameItem{frame.clone(), idx++});
                 if (kind == "video" && total_frames > 0) {
                     int progress = static_cast<int>((static_cast<double>(idx) / total_frames) * 100.0);
@@ -440,10 +440,10 @@ int main(int argc, char** argv) {
 
     std::vector<std::thread> workers;
     for (const auto& rt : opt.rtsps) {
-        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx); });
+        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, &rt); });
     }
     for (const auto& vid : opt.videos) {
-        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx); });
+        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, nullptr); });
     }
 
     for (auto& th : workers) th.join();
