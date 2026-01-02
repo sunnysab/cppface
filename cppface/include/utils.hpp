@@ -62,6 +62,11 @@ public:
         cv_.notify_all();
     }
 
+    size_t size() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return queue_.size();
+    }
+
 private:
     std::deque<T> queue_;
     size_t capacity_;

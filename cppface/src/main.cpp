@@ -33,7 +33,7 @@ struct Options {
     std::string dump_dir;
     int det_w = 640;
     int det_h = 640;
-    size_t queue_cap = 5;
+    size_t queue_cap = 20;
     std::string rtsp_config;
     std::string db_path = "faces/events.db";
     std::string image_log_dir = "image-log";
@@ -265,12 +265,13 @@ void run_stream(const std::string& uri,
         spdlog::warn("Initial RTSP open failed: {}, will retry.", uri);
     }
 
-    size_t qcap = (kind == "rtsp") ? 1 : opt.queue_cap;
-    BoundedQueue<FrameItem> frame_q(std::max<size_t>(1, qcap));
-    BoundedQueue<DetItem> det_q(std::max<size_t>(1, qcap));
+    size_t qcap = std::max<size_t>(1, opt.queue_cap);
+    BoundedQueue<FrameItem> frame_q(qcap);
+    BoundedQueue<DetItem> det_q(qcap);
     std::atomic<bool> stop_capture{false};
     std::atomic<bool> stop_detect{false};
     std::atomic<bool> stop_recog{false};
+    std::atomic<uint64_t> produced{0}, detected{0}, faces_done{0};
 
     double total_frames = (kind == "video") ? cap.get(cv::CAP_PROP_FRAME_COUNT) : 0.0;
     std::atomic<int> last_progress{-1};
@@ -300,6 +301,7 @@ void run_stream(const std::string& uri,
                     }
                 }
                 frame_q.push_drop(FrameItem{frame.clone(), idx++});
+                produced.fetch_add(1, std::memory_order_relaxed);
                 if (kind == "video" && total_frames > 0) {
                     int progress = static_cast<int>((static_cast<double>(idx) / total_frames) * 100.0);
                     int prev = last_progress.load();
@@ -335,6 +337,7 @@ void run_stream(const std::string& uri,
                 cv::imwrite(fname, item->frame);
             }
             det_q.push_drop(DetItem{item->frame, std::move(dets), item->idx});
+            detected.fetch_add(1, std::memory_order_relaxed);
         }
         stop_detect.store(true);
         det_q.notify();
@@ -349,6 +352,7 @@ void run_stream(const std::string& uri,
                 std::array<float, 512> feat{};
                 if (!engine.extract(aligned, feat)) continue;
                 auto [name, score] = gallery.query(feat, opt.match_thresh);
+                faces_done.fetch_add(1, std::memory_order_relaxed);
 
                 std::string image_path;
                 if (name.empty()) {
@@ -392,9 +396,32 @@ void run_stream(const std::string& uri,
         stop_recog.store(true);
     });
 
+    std::atomic<bool> stop_stats{false};
+    std::thread stats([&] {
+        using clk = std::chrono::steady_clock;
+        uint64_t last_p = 0, last_d = 0, last_f = 0;
+        auto last_t = clk::now();
+        while (!stop_stats.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            auto now = clk::now();
+            double secs = std::chrono::duration<double>(now - last_t).count();
+            last_t = now;
+            uint64_t p = produced.load();
+            uint64_t d = detected.load();
+            uint64_t f = faces_done.load();
+            double r_p = (p - last_p) / secs;
+            double r_d = (d - last_d) / secs;
+            double r_f = (f - last_f) / secs;
+            last_p = p; last_d = d; last_f = f;
+            spdlog::info("[perf:{}] read {:.1f}/s det {:.1f}/s faces {:.1f}/s qF {} qD {}", stream_name, r_p, r_d, r_f, frame_q.size(), det_q.size());
+        }
+    });
+
     producer.join();
     detector.join();
     recognizer.join();
+    stop_stats.store(true);
+    if (stats.joinable()) stats.join();
     spdlog::info("Stream finished: {}", uri);
 }
 
