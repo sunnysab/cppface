@@ -10,6 +10,7 @@
 #include <fstream>
 #include <ctime>
 #include <iostream>
+#include <iomanip>
 #include <memory>
 #include <sstream>
 #include <filesystem>
@@ -272,6 +273,7 @@ void run_stream(const std::string& uri,
     std::atomic<bool> stop_detect{false};
     std::atomic<bool> stop_recog{false};
     std::atomic<uint64_t> produced{0}, detected{0}, faces_done{0};
+    std::atomic<uint64_t> dropped_read{0}, dropped_det{0};
 
     double total_frames = (kind == "video") ? cap.get(cv::CAP_PROP_FRAME_COUNT) : 0.0;
     std::atomic<int> last_progress{-1};
@@ -300,7 +302,7 @@ void run_stream(const std::string& uri,
                         frame = frame(roi).clone();
                     }
                 }
-                frame_q.push_drop(FrameItem{frame.clone(), idx++});
+                frame_q.push_drop(FrameItem{frame.clone(), idx++}, &dropped_read);
                 produced.fetch_add(1, std::memory_order_relaxed);
                 if (kind == "video" && total_frames > 0) {
                     int progress = static_cast<int>((static_cast<double>(idx) / total_frames) * 100.0);
@@ -336,7 +338,7 @@ void run_stream(const std::string& uri,
                 std::string fname = opt.image_log_dir + "/" + stream_name + "_f" + std::to_string(item->idx) + ".jpg";
                 cv::imwrite(fname, item->frame);
             }
-            det_q.push_drop(DetItem{item->frame, std::move(dets), item->idx});
+            det_q.push_drop(DetItem{item->frame, std::move(dets), item->idx}, &dropped_det);
             detected.fetch_add(1, std::memory_order_relaxed);
         }
         stop_detect.store(true);
@@ -400,6 +402,7 @@ void run_stream(const std::string& uri,
     std::thread stats([&] {
         using clk = std::chrono::steady_clock;
         uint64_t last_p = 0, last_d = 0, last_f = 0;
+        uint64_t last_drop_r = 0, last_drop_d = 0;
         auto last_t = clk::now();
         while (!stop_stats.load()) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -409,12 +412,21 @@ void run_stream(const std::string& uri,
             uint64_t p = produced.load();
             uint64_t d = detected.load();
             uint64_t f = faces_done.load();
+            uint64_t dr = dropped_read.load();
+            uint64_t dd = dropped_det.load();
             double r_p = (p - last_p) / secs;
             double r_d = (d - last_d) / secs;
             double r_f = (f - last_f) / secs;
+            double r_dr = (dr - last_drop_r) / secs;
+            double r_dd = (dd - last_drop_d) / secs;
             last_p = p; last_d = d; last_f = f;
-            spdlog::info("[perf:{}] read {:.1f}/s det {:.1f}/s faces {:.1f}/s qF {} qD {}", stream_name, r_p, r_d, r_f, frame_q.size(), det_q.size());
+            last_drop_r = dr; last_drop_d = dd;
+            std::cout << "\r[perf:" << stream_name << "] read " << std::fixed << std::setprecision(1)
+                      << r_p << "/s (drop " << r_dr << "/s) det " << r_d << "/s (drop " << r_dd
+                      << "/s) faces " << r_f << "/s qF " << frame_q.size() << " qD " << det_q.size()
+                      << "        " << std::flush;
         }
+        std::cout << std::endl;
     });
 
     producer.join();

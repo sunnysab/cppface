@@ -34,14 +34,16 @@ class BoundedQueue {
 public:
     explicit BoundedQueue(size_t capacity) : capacity_(capacity) {}
 
-    void push_drop(T item) {
+    bool push_drop(T item, std::atomic<uint64_t>* drop_counter = nullptr) {
         std::unique_lock<std::mutex> lock(mtx_);
-        if (capacity_ == 0) return;
+        if (capacity_ == 0) return false;
         if (queue_.size() >= capacity_) {
             queue_.pop_front();
+            if (drop_counter) drop_counter->fetch_add(1, std::memory_order_relaxed);
         }
         queue_.push_back(std::move(item));
         cv_.notify_one();
+        return true;
     }
 
     std::optional<T> pop(std::atomic<bool>& stop_flag) {
