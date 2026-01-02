@@ -4,12 +4,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <thread>
 
 #include <spdlog/spdlog.h>
+#include <opencv2/core/utils/logger.hpp>
 
 struct Options {
     std::vector<std::string> images;
@@ -156,13 +159,24 @@ void run_stream(const std::string& uri,
                 const Options& opt,
                 const std::shared_ptr<ModelContext>& ctx) {
     Engine engine(ctx);
-    cv::VideoCapture cap(uri);
-    if (!cap.isOpened()) {
-        spdlog::error("Failed to open {}", uri);
-        return;
+    cv::VideoCapture cap;
+    auto reopen = [&]() -> bool {
+        if (cap.isOpened()) cap.release();
+        return cap.open(uri);
+    };
+
+    bool is_rtsp = (kind == "rtsp");
+    if (!reopen()) {
+        if (!is_rtsp) {
+            spdlog::error("Failed to open {}", uri);
+            return;
+        }
+        spdlog::warn("Initial RTSP open failed: {}, will retry.", uri);
     }
-    BoundedQueue<FrameItem> frame_q(opt.queue_cap);
-    BoundedQueue<DetItem> det_q(opt.queue_cap);
+
+    size_t qcap = (kind == "rtsp") ? 1 : opt.queue_cap;
+    BoundedQueue<FrameItem> frame_q(std::max<size_t>(1, qcap));
+    BoundedQueue<DetItem> det_q(std::max<size_t>(1, qcap));
     std::atomic<bool> stop_capture{false};
     std::atomic<bool> stop_detect{false};
     std::atomic<bool> stop_recog{false};
@@ -170,9 +184,31 @@ void run_stream(const std::string& uri,
     std::thread producer([&] {
         int64_t idx = 0;
         cv::Mat frame;
-        cap.
-        while (cap.read(frame)) {
-            frame_q.push_drop(FrameItem{frame.clone(), idx++});
+        while (true) {
+            if (!cap.isOpened()) {
+                if (is_rtsp) {
+                    if (!reopen()) {
+                        std::this_thread::sleep_for(std::chrono::seconds(1));
+                        continue;
+                    }
+                    spdlog::info("RTSP reconnected: {}", uri);
+                } else {
+                    break;
+                }
+            }
+
+            if (cap.read(frame)) {
+                frame_q.push_drop(FrameItem{frame.clone(), idx++});
+            } else {
+                if (is_rtsp) {
+                    spdlog::warn("RTSP read failed, reconnecting: {}", uri);
+                    cap.release();
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    continue;
+                } else {
+                    break;
+                }
+            }
         }
         stop_capture.store(true);
         frame_q.notify();
@@ -215,6 +251,9 @@ void run_stream(const std::string& uri,
 
 int main(int argc, char** argv) {
     spdlog::set_pattern("[%H:%M:%S] [%^%l%$] %v");
+    // Silence OpenCV/FFmpeg console logs to keep stdout clean.
+    setenv("OPENCV_FFMPEG_LOGLEVEL", "quiet", 1);
+    cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_SILENT);
     Options opt;
     if (!parse_args(argc, argv, opt)) {
         return 1;
