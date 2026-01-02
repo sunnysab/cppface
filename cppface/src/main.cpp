@@ -245,7 +245,12 @@ void run_stream(const std::string& uri,
                 std::atomic<uint64_t>& unknown_counter,
                 std::unordered_map<std::string, float>& best_sharpness,
                 std::mutex& best_mtx,
-                const Options::RtspEntry* roi_cfg) {
+                const Options::RtspEntry* roi_cfg,
+                std::atomic<uint64_t>& produced_total,
+                std::atomic<uint64_t>& detected_total,
+                std::atomic<uint64_t>& faces_total,
+                std::atomic<uint64_t>& dropped_read_total,
+                std::atomic<uint64_t>& dropped_det_total) {
     Engine engine(ctx);
     cv::VideoCapture cap;
     auto reopen = [&]() -> bool {
@@ -304,6 +309,7 @@ void run_stream(const std::string& uri,
                 }
                 frame_q.push_drop(FrameItem{frame.clone(), idx++}, &dropped_read);
                 produced.fetch_add(1, std::memory_order_relaxed);
+                produced_total.fetch_add(1, std::memory_order_relaxed);
                 if (kind == "video" && total_frames > 0) {
                     int progress = static_cast<int>((static_cast<double>(idx) / total_frames) * 100.0);
                     int prev = last_progress.load();
@@ -340,6 +346,7 @@ void run_stream(const std::string& uri,
             }
             det_q.push_drop(DetItem{item->frame, std::move(dets), item->idx}, &dropped_det);
             detected.fetch_add(1, std::memory_order_relaxed);
+            detected_total.fetch_add(1, std::memory_order_relaxed);
         }
         stop_detect.store(true);
         det_q.notify();
@@ -355,6 +362,7 @@ void run_stream(const std::string& uri,
                 if (!engine.extract(aligned, feat)) continue;
                 auto [name, score] = gallery.query(feat, opt.match_thresh);
                 faces_done.fetch_add(1, std::memory_order_relaxed);
+                faces_total.fetch_add(1, std::memory_order_relaxed);
 
                 std::string image_path;
                 if (name.empty()) {
@@ -477,18 +485,52 @@ int main(int argc, char** argv) {
     event_db->open(opt.db_path);
     spdlog::info("Gallery size: {}", gallery.size());
 
+    std::atomic<uint64_t> produced_total{0}, detected_total{0}, faces_total{0};
+    std::atomic<uint64_t> dropped_read_total{0}, dropped_det_total{0};
+
     for (const auto& img : opt.images) {
         process_image(img, engine, gallery, opt.match_thresh, opt);
     }
 
     std::vector<std::thread> workers;
     for (const auto& rt : opt.rtsps) {
-        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, &rt); });
+        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, &rt, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total); });
     }
     for (const auto& vid : opt.videos) {
-        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, nullptr); });
+        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, nullptr, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total); });
     }
 
     for (auto& th : workers) th.join();
+    // Global perf status thread
+    std::atomic<bool> stop_global{false};
+    std::thread global_stats([&] {
+        using clk = std::chrono::steady_clock;
+        uint64_t last_p = 0, last_d = 0, last_f = 0, last_dr = 0, last_dd = 0;
+        auto last_t = clk::now();
+        while (!stop_global.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            auto now = clk::now();
+            double secs = std::chrono::duration<double>(now - last_t).count();
+            last_t = now;
+            uint64_t p = produced_total.load();
+            uint64_t d = detected_total.load();
+            uint64_t f = faces_total.load();
+            uint64_t dr = dropped_read_total.load();
+            uint64_t dd = dropped_det_total.load();
+            double r_p = (p - last_p) / secs;
+            double r_d = (d - last_d) / secs;
+            double r_f = (f - last_f) / secs;
+            double r_dr = (dr - last_dr) / secs;
+            double r_dd = (dd - last_dd) / secs;
+            last_p = p; last_d = d; last_f = f; last_dr = dr; last_dd = dd;
+            std::cout << "\r[perf:all] read " << std::fixed << std::setprecision(1)
+                      << r_p << "/s (drop " << r_dr << "/s) det " << r_d
+                      << "/s (drop " << r_dd << "/s) faces " << r_f << "/s            " << std::flush;
+        }
+        std::cout << std::endl;
+    });
+
+    stop_global.store(true);
+    if (global_stats.joinable()) global_stats.join();
     return 0;
 }
