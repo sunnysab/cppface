@@ -237,6 +237,9 @@ void run_stream(const std::string& uri,
     std::atomic<bool> stop_detect{false};
     std::atomic<bool> stop_recog{false};
 
+    double total_frames = (kind == "video") ? cap.get(cv::CAP_PROP_FRAME_COUNT) : 0.0;
+    std::atomic<int> last_progress{-1};
+
     std::thread producer([&] {
         int64_t idx = 0;
         cv::Mat frame;
@@ -255,6 +258,14 @@ void run_stream(const std::string& uri,
 
             if (cap.read(frame)) {
                 frame_q.push_drop(FrameItem{frame.clone(), idx++});
+                if (kind == "video" && total_frames > 0) {
+                    int progress = static_cast<int>((static_cast<double>(idx) / total_frames) * 100.0);
+                    int prev = last_progress.load();
+                    if (progress / 5 > prev / 5) {
+                        last_progress.store(progress);
+                        spdlog::info("[video:{}] progress {}%", stream_name, progress);
+                    }
+                }
             } else {
                 if (is_rtsp) {
                     spdlog::warn("RTSP read failed, reconnecting: {}", uri);
@@ -301,7 +312,7 @@ void run_stream(const std::string& uri,
                     if (!aligned.empty()) cv::imwrite(image_path, aligned);
                     gallery.add_entry(name, feat, true, opt.feature_bin);
                     spdlog::info("[{}:{}] frame {} -> new {} (score {:.3f})", kind, stream_name, item->idx, name, score);
-                } else if (kind == "rtsp") {
+                } else {
                     spdlog::info("[{}:{}] frame {} -> {} ({:.3f})", kind, stream_name, item->idx, name, score);
                 }
 
