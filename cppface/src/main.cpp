@@ -358,7 +358,7 @@ void run_stream(const std::string& uri,
                     }
                     if (!aligned.empty()) cv::imwrite(image_path, aligned);
                     gallery.add_entry(name, feat, true, opt.feature_bin);
-                    spdlog::info("[{}:{}] frame {} -> new {} (score {:.3f})", kind, stream_name, item->idx, name, score);
+                    spdlog::info("[{}:{}] frame {} -> new {} (det {:.3f}, sim {:.3f})", kind, stream_name, item->idx, name, det.score, score);
                 } else {
                     float sharp = sharpness_score(aligned);
                     bool save_face = false;
@@ -374,9 +374,9 @@ void run_stream(const std::string& uri,
                         image_path = opt.faces_dir + "/" + name + ".jpg";
                         cv::imwrite(image_path, aligned);
                         gallery.add_entry(name, feat, true, opt.feature_bin);
-                        spdlog::info("[{}:{}] frame {} -> {} (updated best sharpness {:.1f})", kind, stream_name, item->idx, name, sharp);
+                        spdlog::info("[{}:{}] frame {} -> {} (det {:.3f}, sim {:.3f}, updated best sharpness {:.1f})", kind, stream_name, item->idx, name, det.score, score, sharp);
                     } else {
-                        spdlog::info("[{}:{}] frame {} -> {} ({:.3f})", kind, stream_name, item->idx, name, score);
+                        spdlog::info("[{}:{}] frame {} -> {} (det {:.3f}, sim {:.3f})", kind, stream_name, item->idx, name, det.score, score);
                     }
                 }
 
