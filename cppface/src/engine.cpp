@@ -152,7 +152,7 @@ std::vector<FaceDetection> Engine::decode_detections(const std::array<ov::Tensor
             for (int x = 0; x < feat_w; ++x) {
                 int base = row_offset + x;
                 for (int a = 0; a < num_anchors; ++a) {
-                    int idx = a * spatial + base;
+                    int idx = base * num_anchors + a; // data is spatial-major, anchor-minor
                     float sc = score_ptr[idx];
                     if (sc < score_thresh) continue;
 
