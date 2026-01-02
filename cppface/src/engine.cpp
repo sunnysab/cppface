@@ -266,34 +266,9 @@ std::vector<FaceDetection> Engine::detect(const cv::Mat& frame,
         kps_tensors[i] = det_request_.get_output_tensor(ports.kps[i]);
     }
 
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true)) {
-        for (int i = 0; i < 3; ++i) {
-            auto shape = score_tensors[i].get_shape();
-            std::stringstream ss;
-            ss << "SCRFD score[" << i << "] shape: ";
-            for (size_t j = 0; j < shape.size(); ++j) {
-                ss << shape[j] << (j + 1 == shape.size() ? "" : "x");
-            }
-            ss << " idx " << ports.score[i];
-            spdlog::info(ss.str());
-        }
-    }
-
     float final_scale = 1.0f / r; // same scale for x/y
     auto dets = decode_detections(score_tensors, bbox_tensors, kps_tensors,
                                   score_thresh, nms_thresh, final_scale, final_scale);
-    static std::atomic<int> dbg_frames{0};
-    int f = dbg_frames.fetch_add(1);
-    if (f < 5) {
-        float max_score = 0.f;
-        for (int s = 0; s < 3; ++s) {
-            const float* p = score_tensors[s].data<const float>();
-            size_t sz = score_tensors[s].get_size();
-            for (size_t i = 0; i < sz; ++i) max_score = std::max(max_score, p[i]);
-        }
-        spdlog::info("Detect dbg frame {} -> {} faces, max score {:.3f}", f, dets.size(), max_score);
-    }
     // Filter tiny/invalid boxes
     std::vector<FaceDetection> filtered;
     filtered.reserve(dets.size());

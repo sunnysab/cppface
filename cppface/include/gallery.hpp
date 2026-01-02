@@ -40,4 +40,5 @@ private:
     cv::Mat feature_mat_; // rows = entries, cols = 512 (float32)
     std::string feature_bin_path_;
     mutable std::mutex mtx_;
+    size_t pending_save_ = 0;
 };

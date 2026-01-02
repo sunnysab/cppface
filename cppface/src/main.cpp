@@ -18,6 +18,8 @@
 #include <unordered_map>
 
 #include <spdlog/spdlog.h>
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
 #include <opencv2/core/utils/logger.hpp>
 
 struct Options {
@@ -38,6 +40,7 @@ struct Options {
     std::string rtsp_config;
     std::string db_path = "faces/events.db";
     std::string image_log_dir = "image-log";
+    std::string log_file = "monitor.log";
 };
 
 bool load_rtsp_config(const std::string& path, std::vector<Options::RtspEntry>& out) {
@@ -138,6 +141,8 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.db_path = argv[++i];
         } else if (arg == "--image-log" && need_value(arg)) {
             opt.image_log_dir = argv[++i];
+        } else if (arg == "--log-file" && need_value(arg)) {
+            opt.log_file = argv[++i];
         } else if (arg == "--log-level" && need_value(arg)) {
             std::string lvl = argv[++i];
             if (lvl == "debug") spdlog::set_level(spdlog::level::debug);
@@ -151,6 +156,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
                          "  --rtsp-config PATH  Text file with 'name uri [x y w h]' per line\n"
                          "  --db PATH           SQLite database path (default faces/events.db)\n"
                          "  --image-log DIR     Save full frames with detections (default image-log)\n"
+                         "  --log-file PATH     Also write logs to file (default monitor.log)\n"
                          "  --pack NAME         Model pack: antelopev2 | buffalo_l (sets det/rec)\n"
                          "  --det-model PATH    Detector model xml\n"
                          "  --rec-model PATH    Recognition model xml\n"
@@ -437,7 +443,6 @@ void run_stream(const std::string& uri,
 }
 
 int main(int argc, char** argv) {
-    spdlog::set_pattern("[%H:%M:%S] [%^%l%$] %v");
     // Silence OpenCV/FFmpeg console logs to keep stdout clean.
     // Support both env spellings seen in the wild.
     setenv("OPENCV_FFMPEG_LOGLEVEL", "quiet", 1);
@@ -447,6 +452,12 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, opt)) {
         return 1;
     }
+    auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+    auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(opt.log_file, true);
+    std::vector<spdlog::sink_ptr> sinks{console_sink, file_sink};
+    auto logger = std::make_shared<spdlog::logger>("multi", sinks.begin(), sinks.end());
+    spdlog::set_default_logger(logger);
+    spdlog::set_pattern("[%H:%M:%S] [%^%l%$] %v");
 
     if (opt.pack == "antelopev2") {
         opt.det_model = "models/insightface-openvino/antelopev2/scrfd_10g_bnkps.xml";
