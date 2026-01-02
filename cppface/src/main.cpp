@@ -253,7 +253,8 @@ void run_stream(const std::string& uri,
                 std::atomic<uint64_t>& dropped_read_total,
                 std::atomic<uint64_t>& dropped_det_total,
                 std::atomic<uint64_t>& latency_ns_total_global,
-                std::atomic<uint64_t>& latency_count_global) {
+                std::atomic<uint64_t>& latency_count_global,
+                std::atomic<uint64_t>& last_latency_ns_global) {
     Engine engine(ctx);
     cv::VideoCapture cap;
     auto reopen = [&]() -> bool {
@@ -346,6 +347,7 @@ void run_stream(const std::string& uri,
             latency_ns_total_global.fetch_add(static_cast<uint64_t>(age_ns), std::memory_order_relaxed);
             latency_count_global.fetch_add(1, std::memory_order_relaxed);
             auto dets = engine.detect(item->frame, 0.6f, 0.45f);
+            last_latency_ns_global.store(static_cast<uint64_t>(age_ns), std::memory_order_relaxed);
             if (!dets.empty() && !opt.image_log_dir.empty()) {
                 std::filesystem::create_directories(opt.image_log_dir);
                 std::string fname = opt.image_log_dir + "/" + stream_name + "_f" + std::to_string(item->idx) + ".jpg";
@@ -462,6 +464,7 @@ int main(int argc, char** argv) {
     std::atomic<uint64_t> produced_total{0}, detected_total{0}, faces_total{0};
     std::atomic<uint64_t> dropped_read_total{0}, dropped_det_total{0};
     std::atomic<uint64_t> latency_ns_total_global{0}, latency_count_global{0};
+    std::atomic<uint64_t> last_latency_ns_global{0};
 
     for (const auto& img : opt.images) {
         process_image(img, engine, gallery, opt.match_thresh, opt);
@@ -484,6 +487,7 @@ int main(int argc, char** argv) {
             uint64_t dd = dropped_det_total.load();
             uint64_t lat_ns = latency_ns_total_global.load();
             uint64_t lat_cnt = latency_count_global.load();
+            uint64_t last_lat = last_latency_ns_global.load();
             double r_p = (p - last_p) / secs;
             double r_d = (d - last_d) / secs;
             double r_f = (f - last_f) / secs;
@@ -491,20 +495,22 @@ int main(int argc, char** argv) {
             double r_dd = (dd - last_dd) / secs;
             last_p = p; last_d = d; last_f = f; last_dr = dr; last_dd = dd;
             double avg_latency_ms = (lat_cnt > 0) ? (lat_ns / 1e6) / lat_cnt : 0.0;
+            double inst_latency_ms = last_lat / 1e6;
             std::cout << "\r[perf:all] read " << std::fixed << std::setprecision(1)
                       << r_p << "/s (drop " << r_dr << "/s) det " << r_d
                       << "/s (drop " << r_dd << "/s) faces " << r_f << "/s avg-lat "
-                      << std::setprecision(1) << avg_latency_ms << " ms            " << std::flush;
+                      << std::setprecision(1) << avg_latency_ms << " ms inst "
+                      << std::setprecision(1) << inst_latency_ms << " ms            " << std::flush;
         }
         std::cout << std::endl;
     });
 
     std::vector<std::thread> workers;
     for (const auto& rt : opt.rtsps) {
-        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, &rt, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total, latency_ns_total_global, latency_count_global); });
+        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, &rt, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total, latency_ns_total_global, latency_count_global, last_latency_ns_global); });
     }
     for (const auto& vid : opt.videos) {
-        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, nullptr, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total, latency_ns_total_global, latency_count_global); });
+        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, nullptr, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total, latency_ns_total_global, latency_count_global, last_latency_ns_global); });
     }
 
     for (auto& th : workers) th.join();
