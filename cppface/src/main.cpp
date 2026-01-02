@@ -252,7 +252,9 @@ void run_stream(const std::string& uri,
 int main(int argc, char** argv) {
     spdlog::set_pattern("[%H:%M:%S] [%^%l%$] %v");
     // Silence OpenCV/FFmpeg console logs to keep stdout clean.
+    // Support both env spellings seen in the wild.
     setenv("OPENCV_FFMPEG_LOGLEVEL", "quiet", 1);
+    setenv("OPENCV_FFMPEG_LOG_LEVEL", "quiet", 1);
     cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_SILENT);
     Options opt;
     if (!parse_args(argc, argv, opt)) {
