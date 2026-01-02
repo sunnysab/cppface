@@ -1,0 +1,123 @@
+#include "gallery.hpp"
+#include "utils.hpp"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <spdlog/spdlog.h>
+
+namespace fs = std::filesystem;
+
+namespace {
+constexpr char kMagic[4] = {'F', 'T', 'D', 'B'};
+constexpr uint32_t kVersion = 1;
+}
+
+bool Gallery::load_or_build(const std::string& faces_dir,
+                            const std::string& feature_bin_path,
+                            Engine& engine) {
+    if (fs::exists(feature_bin_path) && load_bin(feature_bin_path)) {
+        spdlog::info("Loaded gallery from {}", feature_bin_path);
+        return true;
+    }
+    spdlog::warn("Failed to load {}, rebuilding from {}", feature_bin_path, faces_dir);
+    if (!build_from_dir(faces_dir, engine)) return false;
+    save_bin(feature_bin_path);
+    return true;
+}
+
+std::pair<std::string, float> Gallery::query(const std::array<float, 512>& feat,
+                                             float threshold) const {
+    float best = -1.0f;
+    std::string best_name;
+    for (const auto& e : entries_) {
+        float sim = cosine_similarity(feat, e.feature);
+        if (sim > best) {
+            best = sim;
+            best_name = e.name;
+        }
+    }
+    if (best >= threshold) return {best_name, best};
+    return {"", best};
+}
+
+bool Gallery::load_bin(const std::string& path) {
+    std::ifstream fin(path, std::ios::binary);
+    if (!fin) return false;
+    char magic[4];
+    fin.read(magic, 4);
+    if (std::memcmp(magic, kMagic, 4) != 0) return false;
+    uint32_t version = 0;
+    uint32_t count = 0;
+    fin.read(reinterpret_cast<char*>(&version), sizeof(version));
+    fin.read(reinterpret_cast<char*>(&count), sizeof(count));
+    if (version != kVersion) return false;
+    entries_.clear();
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t name_len = 0;
+        fin.read(reinterpret_cast<char*>(&name_len), sizeof(name_len));
+        if (name_len == 0 || name_len > 1024) return false;
+        std::string name(name_len, '\0');
+        fin.read(name.data(), name_len);
+        GalleryEntry entry;
+        entry.name = name;
+        fin.read(reinterpret_cast<char*>(entry.feature.data()), sizeof(float) * 512);
+        if (!fin) return false;
+        entries_.push_back(std::move(entry));
+    }
+    return true;
+}
+
+bool Gallery::save_bin(const std::string& path) const {
+    std::ofstream fout(path, std::ios::binary | std::ios::trunc);
+    if (!fout) return false;
+    fout.write(kMagic, 4);
+    uint32_t version = kVersion;
+    uint32_t count = static_cast<uint32_t>(entries_.size());
+    fout.write(reinterpret_cast<const char*>(&version), sizeof(version));
+    fout.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    for (const auto& e : entries_) {
+        uint32_t len = static_cast<uint32_t>(e.name.size());
+        fout.write(reinterpret_cast<const char*>(&len), sizeof(len));
+        fout.write(e.name.data(), len);
+        fout.write(reinterpret_cast<const char*>(e.feature.data()), sizeof(float) * 512);
+    }
+    spdlog::info("Saved gallery: {} entries -> {}", entries_.size(), path);
+    return true;
+}
+
+bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
+    entries_.clear();
+    if (!fs::exists(faces_dir)) {
+        spdlog::error("Faces directory not found: {}", faces_dir);
+        return false;
+    }
+    for (auto& p : fs::directory_iterator(faces_dir)) {
+        if (!p.is_regular_file()) continue;
+        const auto ext = p.path().extension().string();
+        if (ext != ".jpg" && ext != ".png" && ext != ".jpeg" && ext != ".bmp") continue;
+        auto name = p.path().stem().string();
+        cv::Mat img = cv::imread(p.path().string());
+        if (img.empty()) {
+            spdlog::warn("Failed to read {}", p.path().string());
+            continue;
+        }
+        auto dets = engine.detect(img, 0.5f, 0.45f);
+        if (dets.empty()) {
+            spdlog::warn("No face in {}", p.path().string());
+            continue;
+        }
+        const auto& det = *std::max_element(
+            dets.begin(), dets.end(),
+            [](const FaceDetection& a, const FaceDetection& b) { return a.score < b.score; });
+        cv::Mat aligned = align_face(img, det.kps, 112);
+        std::array<float, 512> feat{};
+        if (!engine.extract(aligned, feat)) {
+            spdlog::warn("Feature extraction failed for {}", p.path().string());
+            continue;
+        }
+        entries_.push_back(GalleryEntry{std::move(name), feat});
+        spdlog::info("Enrolled {}", p.path().filename().string());
+    }
+    return !entries_.empty();
+}

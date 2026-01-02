@@ -1,0 +1,70 @@
+// utils.hpp
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <optional>
+#include <opencv2/opencv.hpp>
+#include <string>
+#include <vector>
+
+// Standard InsightFace reference landmarks for 112x112 align.
+static const std::array<cv::Point2f, 5> kReferenceLandmarks = {
+    cv::Point2f{38.2946f, 51.6963f},
+    cv::Point2f{73.5318f, 51.5014f},
+    cv::Point2f{56.0252f, 71.7366f},
+    cv::Point2f{41.5493f, 92.3655f},
+    cv::Point2f{70.7299f, 92.2041f},
+};
+
+cv::Mat align_face(const cv::Mat& frame,
+                   const std::array<cv::Point2f, 5>& landmarks,
+                   int output_size = 112);
+
+void l2_normalize(std::array<float, 512>& feat);
+float cosine_similarity(const std::array<float, 512>& a,
+                        const std::array<float, 512>& b);
+
+// Simple bounded queue with drop-oldest policy for backpressure.
+template <typename T>
+class BoundedQueue {
+public:
+    explicit BoundedQueue(size_t capacity) : capacity_(capacity) {}
+
+    void push_drop(T item) {
+        std::unique_lock<std::mutex> lock(mtx_);
+        if (capacity_ == 0) return;
+        if (queue_.size() >= capacity_) {
+            queue_.pop_front();
+        }
+        queue_.push_back(std::move(item));
+        cv_.notify_one();
+    }
+
+    std::optional<T> pop(std::atomic<bool>& stop_flag) {
+        std::unique_lock<std::mutex> lock(mtx_);
+        cv_.wait(lock, [&] { return stop_flag.load() || !queue_.empty(); });
+        if (queue_.empty()) return std::nullopt;
+        T item = std::move(queue_.front());
+        queue_.pop_front();
+        return item;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        queue_.clear();
+    }
+
+    void notify() {
+        cv_.notify_all();
+    }
+
+private:
+    std::deque<T> queue_;
+    size_t capacity_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+};
