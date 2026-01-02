@@ -140,13 +140,12 @@ std::vector<FaceDetection> Engine::decode_detections(const std::array<ov::Tensor
         const float* bbox_ptr = bboxes[s].data<const float>();
         const float* kps_ptr = kps[s].data<const float>();
 
-        auto shape = scores[s].get_shape();
-        if (shape.size() < 4) continue;
-        int feat_h = static_cast<int>(shape[2]);
-        int feat_w = static_cast<int>(shape[3]);
-        if (feat_h == 0 || feat_w == 0) continue;
-        int stride = ctx_->det_width() / feat_w;
+        int stride = strides[s];
+        int feat_w = ctx_->det_width() / stride;
+        int feat_h = ctx_->det_height() / stride;
         int spatial = feat_h * feat_w;
+        size_t expected = static_cast<size_t>(num_anchors * spatial);
+        if (scores[s].get_size() < expected) continue;
 
         for (int y = 0; y < feat_h; ++y) {
             int row_offset = y * feat_w;
@@ -258,8 +257,13 @@ std::vector<FaceDetection> Engine::detect(const cv::Mat& frame,
     if (!logged.exchange(true)) {
         for (int i = 0; i < 3; ++i) {
             auto shape = score_tensors[i].get_shape();
-            spdlog::info("SCRFD score[{}] shape: [{} {} {} {}] idx {}", i,
-                         shape[0], shape[1], shape[2], shape[3], ports.score[i]);
+            std::stringstream ss;
+            ss << "SCRFD score[" << i << "] shape: ";
+            for (size_t j = 0; j < shape.size(); ++j) {
+                ss << shape[j] << (j + 1 == shape.size() ? "" : "x");
+            }
+            ss << " idx " << ports.score[i];
+            spdlog::info(ss.str());
         }
     }
 
