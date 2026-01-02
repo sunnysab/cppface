@@ -473,7 +473,12 @@ int main(int argc, char** argv) {
     std::atomic<bool> stop_global{false};
     std::thread global_stats([&] {
         using clk = std::chrono::steady_clock;
-        uint64_t last_p = 0, last_d = 0, last_f = 0, last_dr = 0, last_dd = 0;
+        struct Sample {
+            double secs;
+            uint64_t p, d, f, dr, dd, lat_ns, lat_cnt, last_lat;
+        };
+        std::deque<Sample> win;
+        const double window_sec = 5.0;
         auto last_t = clk::now();
         while (!stop_global.load()) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -488,17 +493,33 @@ int main(int argc, char** argv) {
             uint64_t lat_ns = latency_ns_total_global.load();
             uint64_t lat_cnt = latency_count_global.load();
             uint64_t last_lat = last_latency_ns_global.load();
-            double r_p = (p - last_p) / secs;
-            double r_d = (d - last_d) / secs;
-            double r_f = (f - last_f) / secs;
-            double r_dr = (dr - last_dr) / secs;
-            double r_dd = (dd - last_dd) / secs;
-            last_p = p; last_d = d; last_f = f; last_dr = dr; last_dd = dd;
-            double avg_latency_ms = (lat_cnt > 0) ? (lat_ns / 1e6) / lat_cnt : 0.0;
+            win.push_back({secs, p, d, f, dr, dd, lat_ns, lat_cnt, last_lat});
+            double acc_s = 0;
+            while (win.size() > 1 && acc_s + win.front().secs > window_sec) {
+                acc_s += win.front().secs;
+                win.pop_front();
+            }
+            double sum_s = 0, rp=0, rd=0, rf=0, rdr=0, rdd=0;
+            double avg_latency_ms = 0.0;
             double inst_latency_ms = last_lat / 1e6;
+            if (win.size() >= 2) {
+                const auto& first = win.front();
+                const auto& last = win.back();
+                double span = 0;
+                for (auto& s : win) span += s.secs;
+                sum_s = span;
+                rp = (last.p - first.p) / span;
+                rd = (last.d - first.d) / span;
+                rf = (last.f - first.f) / span;
+                rdr = (last.dr - first.dr) / span;
+                rdd = (last.dd - first.dd) / span;
+                auto lat_delta_ns = last.lat_ns - first.lat_ns;
+                auto lat_delta_cnt = last.lat_cnt - first.lat_cnt;
+                if (lat_delta_cnt > 0) avg_latency_ms = (lat_delta_ns / 1e6) / lat_delta_cnt;
+            }
             std::cout << "\r[perf:all] read " << std::fixed << std::setprecision(1)
-                      << r_p << "/s (drop " << r_dr << "/s) det " << r_d
-                      << "/s (drop " << r_dd << "/s) faces " << r_f << "/s avg-lat "
+                      << rp << "/s (drop " << rdr << "/s) det " << rd
+                      << "/s (drop " << rdd << "/s) faces " << rf << "/s avg-lat "
                       << std::setprecision(1) << avg_latency_ms << " ms inst "
                       << std::setprecision(1) << inst_latency_ms << " ms            " << std::flush;
         }
