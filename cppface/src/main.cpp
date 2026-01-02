@@ -14,6 +14,7 @@
 #include <sstream>
 #include <filesystem>
 #include <thread>
+#include <unordered_map>
 
 #include <spdlog/spdlog.h>
 #include <opencv2/core/utils/logger.hpp>
@@ -35,6 +36,7 @@ struct Options {
     size_t queue_cap = 5;
     std::string rtsp_config;
     std::string db_path = "faces/events.db";
+    std::string image_log_dir = "image-log";
 };
 
 bool load_rtsp_config(const std::string& path, std::vector<Options::RtspEntry>& out) {
@@ -66,6 +68,36 @@ bool load_rtsp_config(const std::string& path, std::vector<Options::RtspEntry>& 
     }
     spdlog::info("Loaded {} RTSP entries from {}", added, path);
     return added > 0;
+}
+
+uint64_t init_unknown_counter(const std::string& faces_dir) {
+    uint64_t max_id = 0;
+    if (std::filesystem::exists(faces_dir)) {
+        for (auto& p : std::filesystem::directory_iterator(faces_dir)) {
+            if (!p.is_regular_file()) continue;
+            auto stem = p.path().stem().string();
+            const std::string prefix = "unknown_";
+            if (stem.rfind(prefix, 0) == 0) {
+                std::string num = stem.substr(prefix.size());
+                try {
+                    max_id = std::max<uint64_t>(max_id, std::stoull(num));
+                } catch (...) {
+                }
+            }
+        }
+    }
+    return max_id + 1;
+}
+
+float sharpness_score(const cv::Mat& bgr) {
+    if (bgr.empty()) return 0.f;
+    cv::Mat gray;
+    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+    cv::Mat lap;
+    cv::Laplacian(gray, lap, CV_32F);
+    cv::Scalar mean, stddev;
+    cv::meanStdDev(lap, mean, stddev);
+    return static_cast<float>(stddev[0] * stddev[0]);
 }
 
 bool parse_args(int argc, char** argv, Options& opt) {
@@ -111,6 +143,8 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.dump_dir = argv[++i];
         } else if (arg == "--db" && need_value(arg)) {
             opt.db_path = argv[++i];
+        } else if (arg == "--image-log" && need_value(arg)) {
+            opt.image_log_dir = argv[++i];
         } else if (arg == "--log-level" && need_value(arg)) {
             std::string lvl = argv[++i];
             if (lvl == "debug") spdlog::set_level(spdlog::level::debug);
@@ -123,6 +157,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
                          "  --faces DIR         Faces directory (default faces)\n"
                          "  --rtsp-config PATH  Text file with 'name uri' per line\n"
                          "  --db PATH           SQLite database path (default faces/events.db)\n"
+                         "  --image-log DIR     Save full frames with detections (default image-log)\n"
                          "  --pack NAME         Model pack: antelopev2 | buffalo_l (sets det/rec)\n"
                          "  --det-model PATH    Detector model xml\n"
                          "  --rec-model PATH    Recognition model xml\n"
@@ -213,7 +248,10 @@ void run_stream(const std::string& uri,
                 Gallery& gallery,
                 const Options& opt,
                 const std::shared_ptr<ModelContext>& ctx,
-                const std::shared_ptr<EventDB>& db) {
+                const std::shared_ptr<EventDB>& db,
+                std::atomic<uint64_t>& unknown_counter,
+                std::unordered_map<std::string, float>& best_sharpness,
+                std::mutex& best_mtx) {
     Engine engine(ctx);
     cv::VideoCapture cap;
     auto reopen = [&]() -> bool {
@@ -287,13 +325,17 @@ void run_stream(const std::string& uri,
             auto item = frame_q.pop(stop_capture);
             if (!item) break;
             auto dets = engine.detect(item->frame, 0.5f, 0.45f);
+            if (!dets.empty() && !opt.image_log_dir.empty()) {
+                std::filesystem::create_directories(opt.image_log_dir);
+                std::string fname = opt.image_log_dir + "/" + stream_name + "_f" + std::to_string(item->idx) + ".jpg";
+                cv::imwrite(fname, item->frame);
+            }
             det_q.push_drop(DetItem{item->frame, std::move(dets), item->idx});
         }
         stop_detect.store(true);
         det_q.notify();
     });
 
-    static std::atomic<uint64_t> unknown_counter{1};
     std::thread recognizer([&] {
         while (true) {
             auto item = det_q.pop(stop_detect);
@@ -309,11 +351,33 @@ void run_stream(const std::string& uri,
                     uint64_t id = unknown_counter.fetch_add(1);
                     name = "unknown_" + std::to_string(id);
                     image_path = opt.faces_dir + "/" + name + ".jpg";
+                    float sharp = sharpness_score(aligned);
+                    {
+                        std::lock_guard<std::mutex> lk(best_mtx);
+                        best_sharpness[name] = sharp;
+                    }
                     if (!aligned.empty()) cv::imwrite(image_path, aligned);
                     gallery.add_entry(name, feat, true, opt.feature_bin);
                     spdlog::info("[{}:{}] frame {} -> new {} (score {:.3f})", kind, stream_name, item->idx, name, score);
                 } else {
-                    spdlog::info("[{}:{}] frame {} -> {} ({:.3f})", kind, stream_name, item->idx, name, score);
+                    float sharp = sharpness_score(aligned);
+                    bool save_face = false;
+                    {
+                        std::lock_guard<std::mutex> lk(best_mtx);
+                        auto it = best_sharpness.find(name);
+                        if (it == best_sharpness.end() || sharp > it->second) {
+                            it = best_sharpness.insert_or_assign(name, sharp).first;
+                            save_face = true;
+                        }
+                    }
+                    if (save_face) {
+                        image_path = opt.faces_dir + "/" + name + ".jpg";
+                        cv::imwrite(image_path, aligned);
+                        gallery.add_entry(name, feat, true, opt.feature_bin);
+                        spdlog::info("[{}:{}] frame {} -> {} (updated best sharpness {:.1f})", kind, stream_name, item->idx, name, sharp);
+                    } else {
+                        spdlog::info("[{}:{}] frame {} -> {} ({:.3f})", kind, stream_name, item->idx, name, score);
+                    }
                 }
 
                 if (db) {
@@ -352,6 +416,7 @@ int main(int argc, char** argv) {
     // Keep per-pack feature cache to avoid mixing embeddings across model pairs.
     opt.feature_bin = opt.faces_dir + "/features_" + opt.pack + ".bin";
     std::filesystem::create_directories(opt.faces_dir);
+    std::filesystem::create_directories(opt.image_log_dir);
 
     auto model_ctx = std::make_shared<ModelContext>(opt.det_model, opt.rec_model, "CPU", opt.det_w, opt.det_h);
     Engine engine(model_ctx);
@@ -360,6 +425,10 @@ int main(int argc, char** argv) {
         spdlog::error("Failed to load or build gallery.");
         return 1;
     }
+    std::atomic<uint64_t> unknown_counter{init_unknown_counter(opt.faces_dir)};
+    std::unordered_map<std::string, float> best_sharpness;
+    std::mutex best_mtx;
+
     std::filesystem::create_directories(opt.faces_dir);
     auto event_db = std::make_shared<EventDB>();
     event_db->open(opt.db_path);
@@ -371,10 +440,10 @@ int main(int argc, char** argv) {
 
     std::vector<std::thread> workers;
     for (const auto& rt : opt.rtsps) {
-        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db); });
+        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx); });
     }
     for (const auto& vid : opt.videos) {
-        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db); });
+        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx); });
     }
 
     for (auto& th : workers) th.join();
