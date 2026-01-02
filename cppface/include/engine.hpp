@@ -35,8 +35,8 @@ struct ModelContext {
                  int det_width,
                  int det_height);
 
-    const ov::CompiledModel& det_model() const { return det_model_; }
-    const ov::CompiledModel& rec_model() const { return rec_model_; }
+    ov::CompiledModel& det_model() { return det_model_; }
+    ov::CompiledModel& rec_model() { return rec_model_; }
     const DetectorPorts& det_ports() const { return det_ports_; }
     int det_width() const { return det_width_; }
     int det_height() const { return det_height_; }
