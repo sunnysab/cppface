@@ -57,6 +57,33 @@ void ModelContext::build_detector(const std::string& model_path, const std::stri
         else if (c == 20) det_ports_.kps[level] = i;
     }
 
+    auto assign_by_name = [&](const std::string& name, size_t idx) {
+        if (name == "447" || name == "score_8") det_ports_.score[0] = idx;
+        else if (name == "470" || name == "score_16") det_ports_.score[1] = idx;
+        else if (name == "493" || name == "score_32") det_ports_.score[2] = idx;
+        else if (name == "451" || name == "bbox_8") det_ports_.bbox[0] = idx;
+        else if (name == "474" || name == "bbox_16") det_ports_.bbox[1] = idx;
+        else if (name == "497" || name == "bbox_32") det_ports_.bbox[2] = idx;
+        else if (name == "454" || name == "kps_8") det_ports_.kps[0] = idx;
+        else if (name == "477" || name == "kps_16") det_ports_.kps[1] = idx;
+        else if (name == "500" || name == "kps_32") det_ports_.kps[2] = idx;
+    };
+    // If any port missing after shape-based mapping, fall back to name mapping.
+    bool need_name_mapping = false;
+    for (int i = 0; i < 3; ++i) {
+        if (det_ports_.score[i] == std::numeric_limits<size_t>::max() ||
+            det_ports_.bbox[i] == std::numeric_limits<size_t>::max() ||
+            det_ports_.kps[i] == std::numeric_limits<size_t>::max()) {
+            need_name_mapping = true;
+            break;
+        }
+    }
+    if (need_name_mapping) {
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            assign_by_name(outputs[i].get_any_name(), i);
+        }
+    }
+
     for (int i = 0; i < 3; ++i) {
         if (det_ports_.score[i] == std::numeric_limits<size_t>::max() ||
             det_ports_.bbox[i] == std::numeric_limits<size_t>::max() ||
@@ -216,7 +243,10 @@ std::vector<FaceDetection> Engine::detect(const cv::Mat& frame,
         if (ports.score[i] == std::numeric_limits<size_t>::max() ||
             ports.bbox[i] == std::numeric_limits<size_t>::max() ||
             ports.kps[i] == std::numeric_limits<size_t>::max()) {
-            spdlog::error("Detector output indices are not initialized.");
+            static std::atomic<bool> once{false};
+            if (!once.exchange(true)) {
+                spdlog::error("Detector output indices are not initialized.");
+            }
             return {};
         }
         score_tensors[i] = det_request_.get_output_tensor(ports.score[i]);
