@@ -339,6 +339,7 @@ void run_stream(const std::string& uri,
     });
 
     std::thread detector([&] {
+        const float quality_thresh = 80.0f;
         while (true) {
             auto item = frame_q.pop(stop_capture);
             if (!item) break;
@@ -348,14 +349,28 @@ void run_stream(const std::string& uri,
             latency_count_global.fetch_add(1, std::memory_order_relaxed);
             auto dets = engine.detect(item->frame, 0.6f, 0.45f);
             last_latency_ns_global.store(static_cast<uint64_t>(age_ns), std::memory_order_relaxed);
-            if (!dets.empty() && !opt.image_log_dir.empty()) {
-                std::filesystem::create_directories(opt.image_log_dir);
-                std::string fname = opt.image_log_dir + "/" + stream_name + "_f" + std::to_string(item->idx) + ".jpg";
-                cv::imwrite(fname, item->frame);
+            if (!dets.empty()) {
+                std::vector<FaceDetection> good_dets;
+                good_dets.reserve(dets.size());
+                for (auto& det : dets) {
+                    cv::Rect box = det.bbox & cv::Rect2f(0, 0, item->frame.cols, item->frame.rows);
+                    if (box.width <= 0 || box.height <= 0) continue;
+                    cv::Mat roi = item->frame(box);
+                    float sharp = sharpness_score(roi);
+                    if (sharp < quality_thresh) continue;
+                    good_dets.push_back(det);
+                }
+                if (!good_dets.empty()) {
+                    if (!opt.image_log_dir.empty()) {
+                        std::filesystem::create_directories(opt.image_log_dir);
+                        std::string fname = opt.image_log_dir + "/" + stream_name + "_f" + std::to_string(item->idx) + ".jpg";
+                        cv::imwrite(fname, item->frame);
+                    }
+                    det_q.push_drop(DetItem{item->frame, std::move(good_dets), item->idx}, &dropped_det);
+                    detected.fetch_add(1, std::memory_order_relaxed);
+                    detected_total.fetch_add(1, std::memory_order_relaxed);
+                }
             }
-            det_q.push_drop(DetItem{item->frame, std::move(dets), item->idx}, &dropped_det);
-            detected.fetch_add(1, std::memory_order_relaxed);
-            detected_total.fetch_add(1, std::memory_order_relaxed);
         }
         stop_detect.store(true);
         det_q.notify();
