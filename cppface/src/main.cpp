@@ -406,42 +406,9 @@ void run_stream(const std::string& uri,
         stop_recog.store(true);
     });
 
-    std::atomic<bool> stop_stats{false};
-    std::thread stats([&] {
-        using clk = std::chrono::steady_clock;
-        uint64_t last_p = 0, last_d = 0, last_f = 0;
-        uint64_t last_drop_r = 0, last_drop_d = 0;
-        auto last_t = clk::now();
-        while (!stop_stats.load()) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            auto now = clk::now();
-            double secs = std::chrono::duration<double>(now - last_t).count();
-            last_t = now;
-            uint64_t p = produced.load();
-            uint64_t d = detected.load();
-            uint64_t f = faces_done.load();
-            uint64_t dr = dropped_read.load();
-            uint64_t dd = dropped_det.load();
-            double r_p = (p - last_p) / secs;
-            double r_d = (d - last_d) / secs;
-            double r_f = (f - last_f) / secs;
-            double r_dr = (dr - last_drop_r) / secs;
-            double r_dd = (dd - last_drop_d) / secs;
-            last_p = p; last_d = d; last_f = f;
-            last_drop_r = dr; last_drop_d = dd;
-            std::cout << "\r[perf:" << stream_name << "] read " << std::fixed << std::setprecision(1)
-                      << r_p << "/s (drop " << r_dr << "/s) det " << r_d << "/s (drop " << r_dd
-                      << "/s) faces " << r_f << "/s qF " << frame_q.size() << " qD " << det_q.size()
-                      << "        " << std::flush;
-        }
-        std::cout << std::endl;
-    });
-
     producer.join();
     detector.join();
     recognizer.join();
-    stop_stats.store(true);
-    if (stats.joinable()) stats.join();
     spdlog::info("Stream finished: {}", uri);
 }
 
@@ -492,16 +459,6 @@ int main(int argc, char** argv) {
         process_image(img, engine, gallery, opt.match_thresh, opt);
     }
 
-    std::vector<std::thread> workers;
-    for (const auto& rt : opt.rtsps) {
-        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, &rt, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total); });
-    }
-    for (const auto& vid : opt.videos) {
-        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, nullptr, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total); });
-    }
-
-    for (auto& th : workers) th.join();
-    // Global perf status thread
     std::atomic<bool> stop_global{false};
     std::thread global_stats([&] {
         using clk = std::chrono::steady_clock;
@@ -530,6 +487,15 @@ int main(int argc, char** argv) {
         std::cout << std::endl;
     });
 
+    std::vector<std::thread> workers;
+    for (const auto& rt : opt.rtsps) {
+        workers.emplace_back([&, rt] { run_stream(rt.uri, rt.name, "rtsp", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, &rt, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total); });
+    }
+    for (const auto& vid : opt.videos) {
+        workers.emplace_back([&, vid] { run_stream(vid, vid, "video", gallery, opt, model_ctx, event_db, unknown_counter, best_sharpness, best_mtx, nullptr, produced_total, detected_total, faces_total, dropped_read_total, dropped_det_total); });
+    }
+
+    for (auto& th : workers) th.join();
     stop_global.store(true);
     if (global_stats.joinable()) global_stats.join();
     return 0;
