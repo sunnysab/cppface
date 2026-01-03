@@ -112,7 +112,7 @@ bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
         spdlog::error("Faces directory not found: {}", faces_dir);
         return false;
     }
-    for (auto& p : fs::directory_iterator(faces_dir)) {
+    for (auto& p : fs::recursive_directory_iterator(faces_dir)) {
         if (!p.is_regular_file()) continue;
         const auto ext = p.path().extension().string();
         if (ext != ".jpg" && ext != ".png" && ext != ".jpeg" && ext != ".bmp") continue;
