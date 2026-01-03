@@ -4,6 +4,8 @@
 
 #include "engine.hpp"
 #include <array>
+#include <faiss/IndexFlat.h>
+#include <memory>
 #include <opencv2/core.hpp>
 #include <mutex>
 #include <string>
@@ -38,9 +40,11 @@ private:
     bool save_bin(const std::string& path) const;
     bool build_from_dir(const std::string& faces_dir, Engine& engine);
     void rebuild_feature_mat();
+    void rebuild_faiss_index();
 
     std::vector<GalleryEntry> entries_;
     cv::Mat feature_mat_; // rows = entries, cols = 512 (float32)
+    std::unique_ptr<faiss::IndexFlatIP> index_;
     std::string feature_bin_path_;
     mutable std::mutex mtx_;
     size_t pending_save_ = 0;

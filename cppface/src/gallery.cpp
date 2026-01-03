@@ -31,6 +31,7 @@ bool Gallery::load_or_build(const std::string& faces_dir,
     if (fs::exists(feature_bin_path) && load_bin(feature_bin_path)) {
         spdlog::info("Loaded gallery from {}", feature_bin_path);
         rebuild_feature_mat();
+        rebuild_faiss_index();
         pending_save_ = 0;
         return true;
     }
@@ -38,12 +39,23 @@ bool Gallery::load_or_build(const std::string& faces_dir,
     if (!build_from_dir(faces_dir, engine)) return false;
     save_bin(feature_bin_path);
     rebuild_feature_mat();
+    rebuild_faiss_index();
     return true;
 }
 
 std::pair<std::string, float> Gallery::query(const std::array<float, 512>& feat,
                                              float threshold) const {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (index_ && index_->ntotal > 0) {
+        faiss::idx_t label = -1;
+        float score = -1.0f;
+        index_->search(1, feat.data(), 1, &score, &label);
+        if (label >= 0 && static_cast<size_t>(label) < entries_.size() &&
+            score >= threshold) {
+            return {entries_[static_cast<size_t>(label)].name, score};
+        }
+        return {"", score};
+    }
     if (!feature_mat_.empty()) {
         cv::Mat query_vec(512, 1, CV_32F, const_cast<float*>(feat.data()));
         cv::Mat scores = feature_mat_ * query_vec; // [N,1]
@@ -116,7 +128,12 @@ bool Gallery::save_bin(const std::string& path) const {
 }
 
 bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
-    entries_.clear();
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        entries_.clear();
+        feature_mat_.release();
+        index_.reset();
+    }
     if (!fs::exists(faces_dir)) {
         spdlog::error("Faces directory not found: {}", faces_dir);
         return false;
@@ -193,6 +210,18 @@ bool Gallery::add_entry(const std::string& name,
     } else {
         cv::vconcat(feature_mat_, new_row, feature_mat_);
     }
+    if (!index_) {
+        index_ = std::make_unique<faiss::IndexFlatIP>(512);
+        if (!entries_.empty()) {
+            std::vector<float> data(entries_.size() * 512);
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                std::memcpy(data.data() + i * 512, entries_[i].feature.data(), sizeof(float) * 512);
+            }
+            index_->add(entries_.size(), data.data());
+        }
+    } else {
+        index_->add(1, feat.data());
+    }
     if (persist) {
         pending_save_++;
         if (pending_save_ >= 50) {
@@ -215,4 +244,15 @@ void Gallery::rebuild_feature_mat() {
                     entries_[i].feature.data(),
                     sizeof(float) * 512);
     }
+}
+
+void Gallery::rebuild_faiss_index() {
+    index_.reset();
+    if (entries_.empty()) return;
+    index_ = std::make_unique<faiss::IndexFlatIP>(512);
+    std::vector<float> data(entries_.size() * 512);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        std::memcpy(data.data() + i * 512, entries_[i].feature.data(), sizeof(float) * 512);
+    }
+    index_->add(entries_.size(), data.data());
 }
