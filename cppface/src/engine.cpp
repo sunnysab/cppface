@@ -9,9 +9,11 @@ ModelContext::ModelContext(const std::string& det_model_path,
                            const std::string& rec_model_path,
                            const std::string& device,
                            int det_width,
-                           int det_height)
+                           int det_height,
+                           int num_streams)
     : det_width_(det_width),
-      det_height_(det_height) {
+      det_height_(det_height),
+      num_streams_(std::max(1, num_streams)) {
     build_detector(det_model_path, device);
     build_recognizer(rec_model_path, device);
 }
@@ -35,7 +37,7 @@ void ModelContext::build_detector(const std::string& model_path, const std::stri
     ov::AnyMap cfg;
     cfg[ov::hint::performance_mode.name()] = ov::hint::PerformanceMode::THROUGHPUT;
     cfg[ov::inference_num_threads.name()] = 1;
-    cfg[ov::num_streams.name()] = 1;
+    cfg[ov::num_streams.name()] = num_streams_;
     det_model_ = core_.compile_model(processed, device, cfg);
 
     auto outputs = det_model_.outputs();
@@ -115,7 +117,7 @@ void ModelContext::build_recognizer(const std::string& model_path, const std::st
     ov::AnyMap cfg;
     cfg[ov::hint::performance_mode.name()] = ov::hint::PerformanceMode::THROUGHPUT;
     cfg[ov::inference_num_threads.name()] = 1;
-    cfg[ov::num_streams.name()] = 1;
+    cfg[ov::num_streams.name()] = num_streams_;
     rec_model_ = core_.compile_model(processed, device, cfg);
     spdlog::info("Recognizer loaded: {}", model_path);
 }

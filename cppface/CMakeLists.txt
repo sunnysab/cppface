@@ -32,3 +32,23 @@ else()
 endif()
 
 target_compile_definitions(monitor PRIVATE SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO)
+
+add_executable(build_features
+    src/build_features.cpp
+    src/engine.cpp
+    src/gallery.cpp
+    src/utils.cpp
+)
+
+target_include_directories(build_features PRIVATE include)
+target_link_libraries(build_features PRIVATE openvino::runtime ${OpenCV_LIBS} spdlog::spdlog)
+if(TARGET FAISS::faiss)
+    target_link_libraries(build_features PRIVATE FAISS::faiss)
+elseif(TARGET faiss)
+    target_link_libraries(build_features PRIVATE faiss)
+else()
+    target_include_directories(build_features PRIVATE ${FAISS_INCLUDE_DIRS})
+    target_link_libraries(build_features PRIVATE ${FAISS_LIBRARIES})
+endif()
+
+target_compile_definitions(build_features PRIVATE SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO)

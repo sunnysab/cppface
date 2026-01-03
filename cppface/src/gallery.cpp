@@ -1,11 +1,13 @@
 #include "gallery.hpp"
 #include "utils.hpp"
 
+#include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <future>
+#include <thread>
 #include <spdlog/spdlog.h>
 
 namespace fs = std::filesystem;
@@ -17,8 +19,9 @@ constexpr uint32_t kVersion = 1;
 
 bool Gallery::rebuild(const std::string& faces_dir,
                       const std::string& feature_bin_path,
-                      Engine& engine) {
-    if (!build_from_dir(faces_dir, engine)) return false;
+                      Engine& engine,
+                      size_t max_threads) {
+    if (!build_from_dir(faces_dir, engine, max_threads)) return false;
     save_bin(feature_bin_path);
     pending_save_ = 0;
     return true;
@@ -36,10 +39,8 @@ bool Gallery::load_or_build(const std::string& faces_dir,
         return true;
     }
     spdlog::warn("Failed to load {}, rebuilding from {}", feature_bin_path, faces_dir);
-    if (!build_from_dir(faces_dir, engine)) return false;
+    if (!build_from_dir(faces_dir, engine, 0)) return false;
     save_bin(feature_bin_path);
-    rebuild_feature_mat();
-    rebuild_faiss_index();
     return true;
 }
 
@@ -127,7 +128,7 @@ bool Gallery::save_bin(const std::string& path) const {
     return true;
 }
 
-bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
+bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine, size_t max_threads) {
     {
         std::lock_guard<std::mutex> lock(mtx_);
         entries_.clear();
@@ -148,18 +149,28 @@ bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
     if (paths.empty()) return false;
 
     auto ctx = engine.context();
-    unsigned threads = std::max(1u, std::thread::hardware_concurrency());
-    size_t chunk = (paths.size() + threads - 1) / threads;
-    std::vector<std::future<std::vector<GalleryEntry>>> futs;
+    unsigned workers = 0;
+    if (max_threads > 0) {
+        workers = static_cast<unsigned>(max_threads);
+    } else {
+        workers = std::thread::hardware_concurrency();
+    }
+    if (workers == 0) workers = 4;
+    workers = static_cast<unsigned>(std::min<size_t>(workers, paths.size()));
+    spdlog::info("Found {} images, starting parallel enrollment with {} workers...", paths.size(), workers);
+    std::vector<std::vector<GalleryEntry>> locals(workers);
+    std::atomic<size_t> next_idx{0};
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
 
-    for (size_t i = 0; i < paths.size(); i += chunk) {
-        auto start = paths.begin() + i;
-        auto end = (i + chunk < paths.size()) ? start + chunk : paths.end();
-        std::vector<fs::path> chunk_paths(start, end);
-        futs.emplace_back(std::async(std::launch::async, [ctx, chunk_paths]() {
+    for (unsigned w = 0; w < workers; ++w) {
+        threads.emplace_back([&, w] {
             Engine eng(ctx);
-            std::vector<GalleryEntry> local;
-            for (const auto& path : chunk_paths) {
+            auto& local = locals[w];
+            while (true) {
+                size_t idx = next_idx.fetch_add(1);
+                if (idx >= paths.size()) break;
+                const auto& path = paths[idx];
                 cv::Mat img = cv::imread(path.string());
                 if (img.empty()) {
                     spdlog::warn("Failed to read {}", path.string());
@@ -181,21 +192,32 @@ bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
                 }
                 local.push_back(GalleryEntry{path.stem().string(), feat});
             }
-            return local;
-        }));
+        });
     }
 
-    size_t enrolled = 0;
-    for (auto& f : futs) {
-        auto vec = f.get();
-        for (auto& e : vec) {
-            add_entry(e.name, e.feature, false);
+    for (auto& t : threads) t.join();
+
+    size_t total = 0;
+    for (const auto& v : locals) total += v.size();
+    std::vector<GalleryEntry> merged;
+    merged.reserve(total);
+    for (auto& v : locals) {
+        for (auto& e : v) {
             spdlog::info("Enrolled {}", e.name);
-            enrolled++;
+            merged.push_back(std::move(e));
         }
     }
+
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        entries_ = std::move(merged);
+        feature_mat_.release();
+        index_.reset();
+    }
+    rebuild_feature_mat();
+    rebuild_faiss_index();
     pending_save_ = 0;
-    return enrolled > 0;
+    return !entries_.empty();
 }
 
 bool Gallery::add_entry(const std::string& name,

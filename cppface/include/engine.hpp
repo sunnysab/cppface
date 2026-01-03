@@ -33,13 +33,15 @@ struct ModelContext {
                  const std::string& rec_model_path,
                  const std::string& device,
                  int det_width,
-                 int det_height);
+                 int det_height,
+                 int num_streams = 1);
 
     ov::CompiledModel& det_model() { return det_model_; }
     ov::CompiledModel& rec_model() { return rec_model_; }
     const DetectorPorts& det_ports() const { return det_ports_; }
     int det_width() const { return det_width_; }
     int det_height() const { return det_height_; }
+    int num_streams() const { return num_streams_; }
 
 private:
     void build_detector(const std::string& model_path, const std::string& device);
@@ -50,6 +52,7 @@ private:
     ov::CompiledModel rec_model_;
     int det_width_;
     int det_height_;
+    int num_streams_;
 };
 
 class Engine {

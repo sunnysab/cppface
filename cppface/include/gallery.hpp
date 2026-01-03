@@ -24,7 +24,8 @@ public:
                        Engine& engine);
     bool rebuild(const std::string& faces_dir,
                  const std::string& feature_bin_path,
-                 Engine& engine);
+                 Engine& engine,
+                 size_t max_threads = 0);
 
     std::pair<std::string, float> query(const std::array<float, 512>& feat,
                                         float threshold) const;
@@ -38,7 +39,7 @@ public:
 private:
     bool load_bin(const std::string& path);
     bool save_bin(const std::string& path) const;
-    bool build_from_dir(const std::string& faces_dir, Engine& engine);
+    bool build_from_dir(const std::string& faces_dir, Engine& engine, size_t max_threads);
     void rebuild_feature_mat();
     void rebuild_faiss_index();
 
