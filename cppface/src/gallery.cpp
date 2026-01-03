@@ -14,6 +14,15 @@ constexpr char kMagic[4] = {'F', 'T', 'D', 'B'};
 constexpr uint32_t kVersion = 1;
 }
 
+bool Gallery::rebuild(const std::string& faces_dir,
+                      const std::string& feature_bin_path,
+                      Engine& engine) {
+    if (!build_from_dir(faces_dir, engine)) return false;
+    save_bin(feature_bin_path);
+    pending_save_ = 0;
+    return true;
+}
+
 bool Gallery::load_or_build(const std::string& faces_dir,
                             const std::string& feature_bin_path,
                             Engine& engine) {

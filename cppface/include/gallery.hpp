@@ -20,6 +20,9 @@ public:
     bool load_or_build(const std::string& faces_dir,
                        const std::string& feature_bin_path,
                        Engine& engine);
+    bool rebuild(const std::string& faces_dir,
+                 const std::string& feature_bin_path,
+                 Engine& engine);
 
     std::pair<std::string, float> query(const std::array<float, 512>& feat,
                                         float threshold) const;

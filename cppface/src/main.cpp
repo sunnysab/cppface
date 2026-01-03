@@ -539,8 +539,9 @@ int main(int argc, char** argv) {
     auto model_ctx = std::make_shared<ModelContext>(opt.det_model, opt.rec_model, "CPU", opt.det_w, opt.det_h);
     Engine engine(model_ctx);
     Gallery gallery;
-    if (!gallery.load_or_build(opt.faces_dir, opt.feature_bin, engine)) {
-        spdlog::error("Failed to load or build gallery.");
+    // Always rebuild gallery on start to reflect new faces added under faces/ (including subdirs).
+    if (!gallery.rebuild(opt.faces_dir, opt.feature_bin, engine)) {
+        spdlog::error("Failed to rebuild gallery.");
         return 1;
     }
     std::atomic<uint64_t> unknown_counter{init_unknown_counter(opt.faces_dir)};
