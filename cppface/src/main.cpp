@@ -97,6 +97,21 @@ float sharpness_score(const cv::Mat& bgr) {
     return static_cast<float>(stddev[0] * stddev[0]);
 }
 
+cv::Mat expanded_crop(const cv::Mat& frame, const cv::Rect2f& bbox, float scale = 2.0f) {
+    cv::Rect2f rect = bbox;
+    float cx = rect.x + rect.width * 0.5f;
+    float cy = rect.y + rect.height * 0.5f;
+    float w = rect.width * scale;
+    float h = rect.height * scale;
+    cv::Rect roi(static_cast<int>(cx - w * 0.5f),
+                 static_cast<int>(cy - h * 0.5f),
+                 static_cast<int>(w),
+                 static_cast<int>(h));
+    roi &= cv::Rect(0, 0, frame.cols, frame.rows);
+    if (roi.width <= 0 || roi.height <= 0) return cv::Mat();
+    return frame(roi).clone();
+}
+
 float iou_rect(const cv::Rect2f& a, const cv::Rect2f& b) {
     float xx1 = std::max(a.x, b.x);
     float yy1 = std::max(a.y, b.y);
@@ -464,12 +479,13 @@ void run_stream(const std::string& uri,
                     uint64_t id = unknown_counter.fetch_add(1);
                     name = "unknown_" + std::to_string(id);
                     image_path = opt.faces_dir + "/" + name + ".jpg";
+                    cv::Mat big = expanded_crop(item->frame, det.bbox, 2.0f);
                     float sharp = sharpness_score(aligned);
                     {
                         std::lock_guard<std::mutex> lk(best_mtx);
                         best_sharpness[name] = sharp;
                     }
-                    if (!aligned.empty()) cv::imwrite(image_path, aligned);
+                    if (!big.empty()) cv::imwrite(image_path, big);
                     gallery.add_entry(name, feat, true, opt.feature_bin);
                     spdlog::info("[{}:{}] frame {} -> new {} (det {:.3f}, sim {:.3f})", kind, stream_name, item->idx, name, det.score, score);
                 } else {
@@ -485,7 +501,8 @@ void run_stream(const std::string& uri,
                     }
                     if (save_face) {
                         image_path = opt.faces_dir + "/" + name + ".jpg";
-                        cv::imwrite(image_path, aligned);
+                        cv::Mat big = expanded_crop(item->frame, det.bbox, 2.0f);
+                        if (!big.empty()) cv::imwrite(image_path, big);
                         gallery.add_entry(name, feat, true, opt.feature_bin);
                         spdlog::info("[{}:{}] frame {} -> {} (det {:.3f}, sim {:.3f}, updated best sharpness {:.1f})", kind, stream_name, item->idx, name, det.score, score, sharp);
                     } else {
