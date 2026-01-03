@@ -28,6 +28,12 @@ void l2_normalize(std::array<float, 512>& feat);
 float cosine_similarity(const std::array<float, 512>& a,
                         const std::array<float, 512>& b);
 
+float calculate_pose_score(const std::array<cv::Point2f, 5>& kps);
+bool is_face_on_border(const cv::Rect2f& box,
+                        int img_w,
+                        int img_h,
+                        float margin_ratio = 0.02f);
+
 // Simple bounded queue with drop-oldest policy for backpressure.
 template <typename T>
 class BoundedQueue {

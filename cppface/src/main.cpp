@@ -379,7 +379,7 @@ void run_stream(const std::string& uri,
     });
 
     std::thread detector([&] {
-        const float quality_thresh = 80.0f;
+        const float base_quality_thresh = 60.0f;
         while (true) {
             auto item = frame_q.pop(stop_capture);
             if (!item) break;
@@ -393,8 +393,13 @@ void run_stream(const std::string& uri,
                 std::vector<FaceDetection> good_dets;
                 good_dets.reserve(dets.size());
 
+                const auto recent_cut = now - std::chrono::milliseconds(200);
                 // IOU tracker assign IDs
                 for (auto& det : dets) {
+                    cv::Rect2f clipped = det.bbox & cv::Rect2f(0, 0, item->frame.cols, item->frame.rows);
+                    if (clipped.width <= 20 || clipped.height <= 20) continue;
+                    if (is_face_on_border(clipped, item->frame.cols, item->frame.rows)) continue;
+
                     int matched_id = -1;
                     float best_iou = 0.0f;
                     for (const auto& kv : tracks) {
@@ -405,23 +410,41 @@ void run_stream(const std::string& uri,
                         }
                     }
                     if (matched_id == -1) {
+                        float min_dist = 1e9f;
+                        int dist_match_id = -1;
+                        cv::Point2f center_new = (det.bbox.tl() + det.bbox.br()) * 0.5f;
+                        for (const auto& kv : tracks) {
+                            auto ts_it = track_timestamps.find(kv.first);
+                            if (ts_it == track_timestamps.end() || ts_it->second < recent_cut) continue;
+                            cv::Point2f center_old = (kv.second.tl() + kv.second.br()) * 0.5f;
+                            float dist = cv::norm(center_new - center_old);
+                            if (dist < clipped.width * 2.0f && dist < min_dist) {
+                                min_dist = dist;
+                                dist_match_id = kv.first;
+                            }
+                        }
+                        if (dist_match_id != -1) matched_id = dist_match_id;
+                    }
+                    if (matched_id == -1) {
                         matched_id = next_track_id++;
                     }
                     tracks[matched_id] = det.bbox;
                     track_timestamps[matched_id] = now;
 
-                    // quality = sharpness * (1 + area_norm)
-                    cv::Rect box = det.bbox & cv::Rect2f(0, 0, item->frame.cols, item->frame.rows);
-                    if (box.width <= 0 || box.height <= 0) continue;
+                    // quality = sharpness * pose * size
+                    cv::Rect box = clipped;
                     cv::Mat roi = item->frame(box);
                     float sharp = sharpness_score(roi);
-                    float area_norm = (box.area()) / static_cast<float>(item->frame.cols * item->frame.rows + 1e-6f);
-                    float quality = sharp * (1.0f + area_norm * 2.0f);
+                    float pose_score = calculate_pose_score(det.kps);
+                    float size_score = std::min(1.0f, std::min(box.width, box.height) / 112.0f);
+                    float quality = sharp * pose_score * (0.5f + size_score * 0.5f);
 
                     float prev_best = best_scores.count(matched_id) ? best_scores[matched_id] : 0.0f;
                     bool push = false;
-                    if (prev_best == 0.0f) {
-                        if (quality >= quality_thresh) push = true;
+                    if (pose_score < 0.4f) {
+                        push = false;
+                    } else if (prev_best == 0.0f) {
+                        if (quality >= base_quality_thresh) push = true;
                     } else if (quality > prev_best * 1.2f) {
                         push = true;
                     }

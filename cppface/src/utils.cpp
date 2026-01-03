@@ -1,5 +1,6 @@
 #include "utils.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -36,4 +37,32 @@ float cosine_similarity(const std::array<float, 512>& a,
     float dot = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) dot += a[i] * b[i];
     return dot;
+}
+
+float calculate_pose_score(const std::array<cv::Point2f, 5>& kps) {
+    const cv::Point2f& left_eye = kps[0];
+    const cv::Point2f& right_eye = kps[1];
+    const cv::Point2f& nose = kps[2];
+
+    float eyes_center_x = (left_eye.x + right_eye.x) * 0.5f;
+    float eyes_dist = std::abs(right_eye.x - left_eye.x);
+    if (eyes_dist < 1e-3f) return 0.0f;
+
+    float offset = std::abs(nose.x - eyes_center_x);
+    float ratio = offset / (eyes_dist + 1e-6f);
+
+    if (ratio > 0.6f) return 0.1f;
+    float score = 1.0f - (ratio * 0.8f);
+    return std::clamp(score, 0.0f, 1.0f);
+}
+
+bool is_face_on_border(const cv::Rect2f& box,
+                        int img_w,
+                        int img_h,
+                        float margin_ratio) {
+    float margin_w = img_w * margin_ratio;
+    float margin_h = img_h * margin_ratio;
+    if (box.x < margin_w || box.y < margin_h) return true;
+    if (box.br().x > img_w - margin_w || box.br().y > img_h - margin_h) return true;
+    return false;
 }
