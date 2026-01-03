@@ -3,18 +3,79 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cctype>
+#include <csetjmp>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <thread>
 #include <spdlog/spdlog.h>
+#include <jpeglib.h>
 
 namespace fs = std::filesystem;
 
 namespace {
 constexpr char kMagic[4] = {'F', 'T', 'D', 'B'};
 constexpr uint32_t kVersion = 1;
+
+struct JpegErr {
+    jpeg_error_mgr pub;
+    jmp_buf setjmp_buf;
+    bool warned = false;
+    char msg[JMSG_LENGTH_MAX] = {0};
+};
+
+void jpeg_error_exit(j_common_ptr cinfo) {
+    auto* err = reinterpret_cast<JpegErr*>(cinfo->err);
+    (*cinfo->err->format_message)(cinfo, err->msg);
+    longjmp(err->setjmp_buf, 1);
+}
+
+void jpeg_emit_message(j_common_ptr cinfo, int msg_level) {
+    auto* err = reinterpret_cast<JpegErr*>(cinfo->err);
+    if (msg_level <= 0) {
+        err->warned = true;
+        (*cinfo->err->format_message)(cinfo, err->msg);
+    }
+}
+
+bool jpeg_probe_warning(const fs::path& path, std::string& out) {
+    FILE* fp = std::fopen(path.string().c_str(), "rb");
+    if (!fp) return false;
+    jpeg_decompress_struct cinfo{};
+    JpegErr jerr{};
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpeg_error_exit;
+    jerr.pub.emit_message = jpeg_emit_message;
+    bool created = false;
+    if (setjmp(jerr.setjmp_buf)) {
+        if (created) jpeg_destroy_decompress(&cinfo);
+        std::fclose(fp);
+        out = jerr.msg;
+        return true;
+    }
+    jpeg_create_decompress(&cinfo);
+    created = true;
+    jpeg_stdio_src(&cinfo, fp);
+    jpeg_read_header(&cinfo, TRUE);
+    jpeg_destroy_decompress(&cinfo);
+    std::fclose(fp);
+    if (jerr.warned) {
+        out = jerr.msg;
+        return true;
+    }
+    return false;
+}
+
+bool is_jpeg_ext(const std::string& ext) {
+    if (ext.size() != 4 && ext.size() != 5) return false;
+    std::string lower;
+    lower.reserve(ext.size());
+    for (char c : ext) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return lower == ".jpg" || lower == ".jpeg";
+}
 }
 
 bool Gallery::rebuild(const std::string& faces_dir,
@@ -143,7 +204,8 @@ bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine, size_
     for (auto& p : fs::recursive_directory_iterator(faces_dir)) {
         if (!p.is_regular_file()) continue;
         const auto ext = p.path().extension().string();
-        if (ext != ".jpg" && ext != ".png" && ext != ".jpeg" && ext != ".bmp") continue;
+        if (ext != ".jpg" && ext != ".png" && ext != ".jpeg" && ext != ".bmp" &&
+            ext != ".JPG" && ext != ".PNG" && ext != ".JPEG" && ext != ".BMP") continue;
         paths.push_back(p.path());
     }
     if (paths.empty()) return false;
@@ -171,6 +233,11 @@ bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine, size_
                 size_t idx = next_idx.fetch_add(1);
                 if (idx >= paths.size()) break;
                 const auto& path = paths[idx];
+                std::string jpeg_warn;
+                if (is_jpeg_ext(path.extension().string()) &&
+                    jpeg_probe_warning(path, jpeg_warn)) {
+                    spdlog::warn("JPEG warning in {}: {}", path.string(), jpeg_warn);
+                }
                 cv::Mat img = cv::imread(path.string());
                 if (img.empty()) {
                     spdlog::warn("Failed to read {}", path.string());

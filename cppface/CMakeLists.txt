@@ -11,6 +11,7 @@ find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio calib3d)
 find_package(spdlog REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(FAISS REQUIRED)
+find_package(JPEG REQUIRED)
 
 add_executable(monitor
     src/main.cpp
@@ -21,7 +22,7 @@ add_executable(monitor
 )
 
 target_include_directories(monitor PRIVATE include)
-target_link_libraries(monitor PRIVATE openvino::runtime ${OpenCV_LIBS} spdlog::spdlog SQLite::SQLite3)
+target_link_libraries(monitor PRIVATE openvino::runtime ${OpenCV_LIBS} spdlog::spdlog SQLite::SQLite3 JPEG::JPEG)
 if(TARGET FAISS::faiss)
     target_link_libraries(monitor PRIVATE FAISS::faiss)
 elseif(TARGET faiss)
@@ -41,7 +42,7 @@ add_executable(build_features
 )
 
 target_include_directories(build_features PRIVATE include)
-target_link_libraries(build_features PRIVATE openvino::runtime ${OpenCV_LIBS} spdlog::spdlog)
+target_link_libraries(build_features PRIVATE openvino::runtime ${OpenCV_LIBS} spdlog::spdlog JPEG::JPEG)
 if(TARGET FAISS::faiss)
     target_link_libraries(build_features PRIVATE FAISS::faiss)
 elseif(TARGET faiss)
