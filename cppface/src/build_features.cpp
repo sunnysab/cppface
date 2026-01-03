@@ -21,7 +21,7 @@ struct Options {
     int det_w = 640;
     int det_h = 640;
     size_t threads = 0;
-    int streams = 1;
+    int streams = 0;
     std::string log_file;
 };
 
@@ -74,7 +74,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
                          "  --rec-model PATH    Recognition model xml\n"
                          "  --det-size WxH      Detector input (default 640x640)\n"
                          "  --threads N         Worker threads (default: CPU cores)\n"
-                         "  --streams N         OpenVINO streams (default 1)\n"
+                         "  --streams N         OpenVINO streams (default: threads)\n"
                          "  --log-file PATH     Also write logs to file\n";
             return false;
         } else {
@@ -115,7 +115,9 @@ int main(int argc, char** argv) {
         if (opt.threads == 0) opt.threads = 4;
     }
 
-    if (opt.streams < 1) opt.streams = 1;
+    if (opt.streams < 1) {
+        opt.streams = static_cast<int>(opt.threads);
+    }
 
     std::filesystem::create_directories(opt.faces_dir);
     std::filesystem::path bin_path(opt.feature_bin);
