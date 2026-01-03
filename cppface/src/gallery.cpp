@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <future>
 #include <spdlog/spdlog.h>
 
 namespace fs = std::filesystem;
@@ -115,42 +116,69 @@ bool Gallery::save_bin(const std::string& path) const {
 }
 
 bool Gallery::build_from_dir(const std::string& faces_dir, Engine& engine) {
-    std::lock_guard<std::mutex> lock(mtx_);
     entries_.clear();
     if (!fs::exists(faces_dir)) {
         spdlog::error("Faces directory not found: {}", faces_dir);
         return false;
     }
+    std::vector<fs::path> paths;
     for (auto& p : fs::recursive_directory_iterator(faces_dir)) {
         if (!p.is_regular_file()) continue;
         const auto ext = p.path().extension().string();
         if (ext != ".jpg" && ext != ".png" && ext != ".jpeg" && ext != ".bmp") continue;
-        auto name = p.path().stem().string();
-        cv::Mat img = cv::imread(p.path().string());
-        if (img.empty()) {
-            spdlog::warn("Failed to read {}", p.path().string());
-            continue;
-        }
-        auto dets = engine.detect(img, 0.5f, 0.45f);
-        if (dets.empty()) {
-            spdlog::warn("No face in {}", p.path().string());
-            continue;
-        }
-        const auto& det = *std::max_element(
-            dets.begin(), dets.end(),
-            [](const FaceDetection& a, const FaceDetection& b) { return a.score < b.score; });
-        cv::Mat aligned = align_face(img, det.kps, 112);
-        std::array<float, 512> feat{};
-        if (!engine.extract(aligned, feat)) {
-            spdlog::warn("Feature extraction failed for {}", p.path().string());
-            continue;
-        }
-        entries_.push_back(GalleryEntry{std::move(name), feat});
-        spdlog::info("Enrolled {}", p.path().filename().string());
+        paths.push_back(p.path());
     }
-    rebuild_feature_mat();
+    if (paths.empty()) return false;
+
+    auto ctx = engine.context();
+    unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+    size_t chunk = (paths.size() + threads - 1) / threads;
+    std::vector<std::future<std::vector<GalleryEntry>>> futs;
+
+    for (size_t i = 0; i < paths.size(); i += chunk) {
+        auto start = paths.begin() + i;
+        auto end = (i + chunk < paths.size()) ? start + chunk : paths.end();
+        std::vector<fs::path> chunk_paths(start, end);
+        futs.emplace_back(std::async(std::launch::async, [ctx, chunk_paths]() {
+            Engine eng(ctx);
+            std::vector<GalleryEntry> local;
+            for (const auto& path : chunk_paths) {
+                cv::Mat img = cv::imread(path.string());
+                if (img.empty()) {
+                    spdlog::warn("Failed to read {}", path.string());
+                    continue;
+                }
+                auto dets = eng.detect(img, 0.5f, 0.45f);
+                if (dets.empty()) {
+                    spdlog::warn("No face in {}", path.string());
+                    continue;
+                }
+                const auto& det = *std::max_element(
+                    dets.begin(), dets.end(),
+                    [](const FaceDetection& a, const FaceDetection& b) { return a.score < b.score; });
+                cv::Mat aligned = align_face(img, det.kps, 112);
+                std::array<float, 512> feat{};
+                if (!eng.extract(aligned, feat)) {
+                    spdlog::warn("Feature extraction failed for {}", path.string());
+                    continue;
+                }
+                local.push_back(GalleryEntry{path.stem().string(), feat});
+            }
+            return local;
+        }));
+    }
+
+    size_t enrolled = 0;
+    for (auto& f : futs) {
+        auto vec = f.get();
+        for (auto& e : vec) {
+            add_entry(e.name, e.feature, false);
+            spdlog::info("Enrolled {}", e.name);
+            enrolled++;
+        }
+    }
     pending_save_ = 0;
-    return !entries_.empty();
+    return enrolled > 0;
 }
 
 bool Gallery::add_entry(const std::string& name,

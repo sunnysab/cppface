@@ -64,6 +64,7 @@ public:
                  std::array<float, 512>& feature);
 
     int embedding_dim() const { return 512; }
+    std::shared_ptr<ModelContext> context() const { return ctx_; }
 
 private:
     std::vector<FaceDetection> decode_detections(const std::array<ov::Tensor, 3>& scores,
