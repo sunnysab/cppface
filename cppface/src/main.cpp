@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <csignal>
 #include <cstdlib>
 #include <fstream>
 #include <ctime>
@@ -63,6 +64,13 @@ struct Options {
     int ipm_h = 0;
     bool ipm_enabled = false;
 };
+
+namespace {
+std::atomic<bool> g_stop_requested{false};
+void handle_sigint(int) {
+    g_stop_requested.store(true, std::memory_order_relaxed);
+}
+} // namespace
 
 bool load_rtsp_config(const std::string& path, std::vector<Options::RtspEntry>& out) {
     std::ifstream fin(path);
@@ -450,6 +458,7 @@ void run_stream(const std::string& uri,
     std::atomic<uint64_t> dropped_read{0}, dropped_det{0};
     std::unordered_map<int, TrackState> tracks;
     int next_track_id = 1;
+    auto stop_requested = [] { return g_stop_requested.load(std::memory_order_relaxed); };
 
     double total_frames = (kind == "video") ? cap.get(cv::CAP_PROP_FRAME_COUNT) : 0.0;
     std::atomic<int> last_progress{-1};
@@ -458,6 +467,7 @@ void run_stream(const std::string& uri,
         int64_t idx = 0;
         cv::Mat frame;
         while (true) {
+            if (stop_requested()) break;
             if (!cap.isOpened()) {
                 if (is_rtsp) {
                     if (!reopen()) {
@@ -471,6 +481,7 @@ void run_stream(const std::string& uri,
             }
 
             if (cap.read(frame)) {
+                if (stop_requested()) break;
                 if (roi_cfg && roi_cfg->w > 0 && roi_cfg->h > 0) {
                     cv::Rect roi(roi_cfg->x, roi_cfg->y, roi_cfg->w, roi_cfg->h);
                     roi &= cv::Rect(0, 0, frame.cols, frame.rows);
@@ -490,6 +501,7 @@ void run_stream(const std::string& uri,
                     }
                 }
             } else {
+                if (stop_requested()) break;
                 if (is_rtsp) {
                     spdlog::warn("RTSP read failed, reconnecting: {}", uri);
                     cap.release();
@@ -508,6 +520,7 @@ void run_stream(const std::string& uri,
     std::thread detector([&] {
         const float base_quality_thresh = opt.quality_min;
         while (true) {
+            if (stop_requested()) break;
             auto item = frame_q.pop(stop_capture);
             if (!item) break;
             auto now = std::chrono::steady_clock::now();
@@ -660,6 +673,7 @@ void run_stream(const std::string& uri,
 
     std::thread recognizer([&] {
         while (true) {
+            if (stop_requested()) break;
             auto item = det_q.pop(stop_detect);
             if (!item) break;
             for (const auto& det : item->dets) {
@@ -733,13 +747,26 @@ void run_stream(const std::string& uri,
         stop_recog.store(true);
     });
 
+    std::thread stop_watcher([&] {
+        while (!stop_requested()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        stop_capture.store(true);
+        stop_detect.store(true);
+        stop_recog.store(true);
+        frame_q.notify();
+        det_q.notify();
+    });
+
     producer.join();
     detector.join();
     recognizer.join();
+    if (stop_watcher.joinable()) stop_watcher.join();
     spdlog::info("Stream finished: {}", uri);
 }
 
 int main(int argc, char** argv) {
+    std::signal(SIGINT, handle_sigint);
     // Silence OpenCV/FFmpeg console logs to keep stdout clean.
     // Support both env spellings seen in the wild.
     setenv("OPENCV_FFMPEG_LOGLEVEL", "quiet", 1);
@@ -804,7 +831,7 @@ int main(int argc, char** argv) {
         std::deque<Sample> win;
         const double window_sec = 5.0;
         auto last_t = clk::now();
-        while (!stop_global.load()) {
+        while (!stop_global.load() && !g_stop_requested.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             auto now = clk::now();
             double secs = std::chrono::duration<double>(now - last_t).count();
