@@ -129,9 +129,9 @@ Engine::Engine(std::shared_ptr<ModelContext> ctx)
     det_img_.create(ctx_->det_height(), ctx_->det_width(), CV_8UC3);
 }
 
-std::vector<FaceDetection> Engine::decode_detections(const std::array<ov::Tensor, 3>& scores,
-                                                     const std::array<ov::Tensor, 3>& bboxes,
-                                                     const std::array<ov::Tensor, 3>& kps,
+std::vector<FaceDetection> Engine::decode_detections(std::array<ov::Tensor, 3>& scores,
+                                                     std::array<ov::Tensor, 3>& bboxes,
+                                                     std::array<ov::Tensor, 3>& kps,
                                                      float score_thresh,
                                                      float nms_thresh,
                                                      float scale_x,
@@ -142,9 +142,9 @@ std::vector<FaceDetection> Engine::decode_detections(const std::array<ov::Tensor
     proposals.reserve(2000);
 
     for (int s = 0; s < 3; ++s) {
-        const float* score_ptr = scores[s].data<const float>();
-        const float* bbox_ptr = bboxes[s].data<const float>();
-        const float* kps_ptr = kps[s].data<const float>();
+        const float* score_ptr = scores[s].data<float>();
+        const float* bbox_ptr = bboxes[s].data<float>();
+        const float* kps_ptr = kps[s].data<float>();
 
         int stride = strides[s];
         int feat_w = ctx_->det_width() / stride;

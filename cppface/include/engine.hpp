@@ -70,9 +70,9 @@ public:
     std::shared_ptr<ModelContext> context() const { return ctx_; }
 
 private:
-    std::vector<FaceDetection> decode_detections(const std::array<ov::Tensor, 3>& scores,
-                                                 const std::array<ov::Tensor, 3>& bboxes,
-                                                 const std::array<ov::Tensor, 3>& kps,
+    std::vector<FaceDetection> decode_detections(std::array<ov::Tensor, 3>& scores,
+                                                 std::array<ov::Tensor, 3>& bboxes,
+                                                 std::array<ov::Tensor, 3>& kps,
                                                  float score_thresh,
                                                  float nms_thresh,
                                                  float scale_x,
