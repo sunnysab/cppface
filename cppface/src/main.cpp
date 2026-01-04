@@ -22,6 +22,7 @@
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <opencv2/core/utils/logger.hpp>
+#include <opencv2/imgproc.hpp>
 
 struct Options {
     std::vector<std::string> images;
@@ -42,6 +43,12 @@ struct Options {
     std::string db_path = "faces/events.db";
     std::string image_log_dir = "image-log";
     std::string log_file = "monitor.log";
+    std::string ipm_path;
+    cv::Mat ipm_H;
+    cv::Mat ipm_H_inv;
+    int ipm_w = 0;
+    int ipm_h = 0;
+    bool ipm_enabled = false;
 };
 
 bool load_rtsp_config(const std::string& path, std::vector<Options::RtspEntry>& out) {
@@ -65,6 +72,30 @@ bool load_rtsp_config(const std::string& path, std::vector<Options::RtspEntry>& 
     }
     spdlog::info("Loaded {} RTSP entries from {}", added, path);
     return added > 0;
+}
+
+bool load_homography(const std::string& path, cv::Mat& H) {
+    std::ifstream fin(path);
+    if (!fin) {
+        spdlog::error("Failed to open ipm file {}", path);
+        return false;
+    }
+    std::vector<double> vals;
+    vals.reserve(9);
+    double v = 0.0;
+    while (fin >> v) {
+        vals.push_back(v);
+        if (vals.size() == 9) break;
+    }
+    if (vals.size() != 9) {
+        spdlog::error("IPM file {} must contain 9 numbers", path);
+        return false;
+    }
+    H = cv::Mat(3, 3, CV_64F);
+    for (int i = 0; i < 9; ++i) {
+        H.at<double>(i / 3, i % 3) = vals[i];
+    }
+    return true;
 }
 
 uint64_t init_unknown_counter(const std::string& faces_dir) {
@@ -171,6 +202,15 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.image_log_dir = argv[++i];
         } else if (arg == "--log-file" && need_value(arg)) {
             opt.log_file = argv[++i];
+        } else if (arg == "--ipm" && need_value(arg)) {
+            opt.ipm_path = argv[++i];
+        } else if (arg == "--ipm-size" && need_value(arg)) {
+            std::string s = argv[++i];
+            char sep = s.find('x') != std::string::npos ? 'x' : ',';
+            auto pos = s.find(sep);
+            if (pos == std::string::npos) return false;
+            opt.ipm_w = std::stoi(s.substr(0, pos));
+            opt.ipm_h = std::stoi(s.substr(pos + 1));
         } else if (arg == "--log-level" && need_value(arg)) {
             std::string lvl = argv[++i];
             if (lvl == "debug") spdlog::set_level(spdlog::level::debug);
@@ -185,6 +225,8 @@ bool parse_args(int argc, char** argv, Options& opt) {
                          "  --db PATH           SQLite database path (default faces/events.db)\n"
                          "  --image-log DIR     Save full frames with detections (default image-log)\n"
                          "  --log-file PATH     Also write logs to file (default monitor.log)\n"
+                         "  --ipm PATH          3x3 homography file for inverse perspective mapping\n"
+                         "  --ipm-size WxH      Output size for IPM warp (default: input size)\n"
                          "  --pack NAME         Model pack: antelopev2 | buffalo_l (sets det/rec)\n"
                          "  --det-model PATH    Detector model xml\n"
                          "  --rec-model PATH    Recognition model xml\n"
@@ -198,6 +240,15 @@ bool parse_args(int argc, char** argv, Options& opt) {
         }
     }
     if (!opt.rtsp_config.empty()) load_rtsp_config(opt.rtsp_config, opt.rtsps);
+    if (!opt.ipm_path.empty()) {
+        if (!load_homography(opt.ipm_path, opt.ipm_H)) return false;
+        opt.ipm_H_inv = opt.ipm_H.inv();
+        opt.ipm_enabled = true;
+        if (opt.ipm_w < 1 || opt.ipm_h < 1) {
+            opt.ipm_w = 0;
+            opt.ipm_h = 0;
+        }
+    }
     return !(opt.images.empty() && opt.videos.empty() && opt.rtsps.empty());
 }
 
@@ -387,7 +438,42 @@ void run_stream(const std::string& uri,
             auto age_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - item->ts_read).count();
             latency_ns_total_global.fetch_add(static_cast<uint64_t>(age_ns), std::memory_order_relaxed);
             latency_count_global.fetch_add(1, std::memory_order_relaxed);
-            auto dets = engine.detect(item->frame, 0.6f, 0.45f);
+            cv::Mat det_frame = item->frame;
+            if (opt.ipm_enabled) {
+                cv::Size out_size = (opt.ipm_w > 0 && opt.ipm_h > 0)
+                    ? cv::Size(opt.ipm_w, opt.ipm_h)
+                    : item->frame.size();
+                cv::warpPerspective(item->frame, det_frame, opt.ipm_H, out_size,
+                                    cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+            }
+            auto dets = engine.detect(det_frame, 0.6f, 0.45f);
+            if (opt.ipm_enabled && !dets.empty()) {
+                for (auto& det : dets) {
+                    std::vector<cv::Point2f> kps(det.kps.begin(), det.kps.end());
+                    std::vector<cv::Point2f> kps_out;
+                    cv::perspectiveTransform(kps, kps_out, opt.ipm_H_inv);
+                    for (size_t i = 0; i < det.kps.size(); ++i) det.kps[i] = kps_out[i];
+
+                    std::vector<cv::Point2f> corners{
+                        det.bbox.tl(),
+                        cv::Point2f(det.bbox.x + det.bbox.width, det.bbox.y),
+                        det.bbox.br(),
+                        cv::Point2f(det.bbox.x, det.bbox.y + det.bbox.height)
+                    };
+                    std::vector<cv::Point2f> corners_out;
+                    cv::perspectiveTransform(corners, corners_out, opt.ipm_H_inv);
+                    float min_x = corners_out[0].x, max_x = corners_out[0].x;
+                    float min_y = corners_out[0].y, max_y = corners_out[0].y;
+                    for (const auto& p : corners_out) {
+                        min_x = std::min(min_x, p.x);
+                        max_x = std::max(max_x, p.x);
+                        min_y = std::min(min_y, p.y);
+                        max_y = std::max(max_y, p.y);
+                    }
+                    det.bbox = cv::Rect2f(cv::Point2f(min_x, min_y),
+                                          cv::Point2f(max_x, max_y));
+                }
+            }
             last_latency_ns_global.store(static_cast<uint64_t>(age_ns), std::memory_order_relaxed);
             if (!dets.empty()) {
                 std::vector<FaceDetection> good_dets;
