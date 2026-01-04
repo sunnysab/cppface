@@ -23,12 +23,18 @@ static const std::array<cv::Point2f, 5> kReferenceLandmarks = {
 cv::Mat align_face(const cv::Mat& frame,
                    const std::array<cv::Point2f, 5>& landmarks,
                    int output_size = 112);
+cv::Mat align_face_weighted(const cv::Mat& frame,
+                            const std::array<cv::Point2f, 5>& landmarks,
+                            const std::array<float, 5>& weights,
+                            int output_size = 112);
 
 void l2_normalize(std::array<float, 512>& feat);
 float cosine_similarity(const std::array<float, 512>& a,
                         const std::array<float, 512>& b);
 
 float calculate_pose_score(const std::array<cv::Point2f, 5>& kps);
+float estimate_pitch_deg(const std::array<cv::Point2f, 5>& kps);
+std::array<float, 5> landmark_weights_for_pitch(float pitch_deg);
 bool is_face_on_border(const cv::Rect2f& box,
                         int img_w,
                         int img_h,
