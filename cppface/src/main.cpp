@@ -17,6 +17,7 @@
 #include <thread>
 #include <unordered_map>
 #include <map>
+#include <unordered_set>
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/basic_file_sink.h>
@@ -50,6 +51,11 @@ struct Options {
     double clahe_clip = 2.0;
     int clahe_grid = 8;
     float max_pitch = 45.0f;
+    float track_high = 0.6f;
+    float track_low = 0.3f;
+    float track_iou = 0.3f;
+    int track_ttl_ms = 2000;
+    float quality_min = 60.0f;
     std::string ipm_path;
     cv::Mat ipm_H;
     cv::Mat ipm_H_inv;
@@ -235,6 +241,16 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.clahe_grid = std::stoi(argv[++i]);
         } else if (arg == "--max-pitch" && need_value(arg)) {
             opt.max_pitch = std::stof(argv[++i]);
+        } else if (arg == "--track-high" && need_value(arg)) {
+            opt.track_high = std::stof(argv[++i]);
+        } else if (arg == "--track-low" && need_value(arg)) {
+            opt.track_low = std::stof(argv[++i]);
+        } else if (arg == "--track-iou" && need_value(arg)) {
+            opt.track_iou = std::stof(argv[++i]);
+        } else if (arg == "--track-ttl" && need_value(arg)) {
+            opt.track_ttl_ms = std::stoi(argv[++i]);
+        } else if (arg == "--quality-min" && need_value(arg)) {
+            opt.quality_min = std::stof(argv[++i]);
         } else if (arg == "--image-log" && need_value(arg)) {
             opt.image_log_dir = argv[++i];
         } else if (arg == "--log-file" && need_value(arg)) {
@@ -270,6 +286,11 @@ bool parse_args(int argc, char** argv, Options& opt) {
                          "  --clahe-clip VAL    CLAHE clip limit (default 2.0)\n"
                          "  --clahe-grid N      CLAHE grid size (default 8)\n"
                          "  --max-pitch DEG     Skip recognition above this pitch (default 45)\n"
+                         "  --track-high FLOAT  High conf threshold (default 0.6)\n"
+                         "  --track-low FLOAT   Low conf threshold (default 0.3)\n"
+                         "  --track-iou FLOAT   IOU threshold (default 0.3)\n"
+                         "  --track-ttl MS      Track stale timeout in ms (default 2000)\n"
+                         "  --quality-min VAL   Min quality to accept best frame (default 60)\n"
                          "  --ipm PATH          3x3 homography file for inverse perspective mapping\n"
                          "  --ipm-size WxH      Output size for IPM warp (default: input size)\n"
                          "  --pack NAME         Model pack: antelopev2 | buffalo_l (sets det/rec)\n"
@@ -307,6 +328,18 @@ struct DetItem {
     cv::Mat frame;
     std::vector<FaceDetection> dets;
     int64_t idx;
+};
+
+struct TrackState {
+    cv::Rect2f bbox;
+    std::array<cv::Point2f, 5> kps{};
+    float det_score = 0.0f;
+    float best_quality = 0.0f;
+    FaceDetection best_det{};
+    cv::Mat best_frame;
+    int64_t best_frame_idx = 0;
+    bool has_best = false;
+    std::chrono::steady_clock::time_point last_seen;
 };
 
 void process_image(const std::string& path, Engine& engine, const Gallery& gallery, float thresh, const Options& opt) {
@@ -415,9 +448,7 @@ void run_stream(const std::string& uri,
     std::atomic<uint64_t> produced{0}, detected{0}, faces_done{0};
     std::atomic<uint64_t> kept_faces{0};
     std::atomic<uint64_t> dropped_read{0}, dropped_det{0};
-    std::map<int, cv::Rect2f> tracks;
-    std::map<int, std::chrono::steady_clock::time_point> track_timestamps;
-    std::map<int, float> best_scores;
+    std::unordered_map<int, TrackState> tracks;
     int next_track_id = 1;
 
     double total_frames = (kind == "video") ? cap.get(cv::CAP_PROP_FRAME_COUNT) : 0.0;
@@ -475,7 +506,7 @@ void run_stream(const std::string& uri,
     });
 
     std::thread detector([&] {
-        const float base_quality_thresh = 60.0f;
+        const float base_quality_thresh = opt.quality_min;
         while (true) {
             auto item = frame_q.pop(stop_capture);
             if (!item) break;
@@ -520,97 +551,106 @@ void run_stream(const std::string& uri,
                 }
             }
             last_latency_ns_global.store(static_cast<uint64_t>(age_ns), std::memory_order_relaxed);
-            if (!dets.empty()) {
-                std::vector<FaceDetection> good_dets;
-                good_dets.reserve(dets.size());
+            if (dets.empty()) continue;
 
-                const auto recent_cut = now - std::chrono::milliseconds(200);
-                // IOU tracker assign IDs
-                for (auto& det : dets) {
-                    cv::Rect2f clipped = det.bbox & cv::Rect2f(0, 0, item->frame.cols, item->frame.rows);
-                    if (clipped.width <= 20 || clipped.height <= 20) continue;
-                    if (is_face_on_border(clipped, item->frame.cols, item->frame.rows)) continue;
+            std::vector<FaceDetection> high_dets;
+            std::vector<FaceDetection> low_dets;
+            high_dets.reserve(dets.size());
+            low_dets.reserve(dets.size());
 
-                    int matched_id = -1;
-                    float best_iou = 0.0f;
-                    for (const auto& kv : tracks) {
-                        float iou = iou_rect(det.bbox, kv.second);
-                        if (iou > 0.3f && iou > best_iou) {
-                            best_iou = iou;
-                            matched_id = kv.first;
-                        }
-                    }
-                    if (matched_id == -1) {
-                        float min_dist = 1e9f;
-                        int dist_match_id = -1;
-                        cv::Point2f center_new = (det.bbox.tl() + det.bbox.br()) * 0.5f;
-                        for (const auto& kv : tracks) {
-                            auto ts_it = track_timestamps.find(kv.first);
-                            if (ts_it == track_timestamps.end() || ts_it->second < recent_cut) continue;
-                            cv::Point2f center_old = (kv.second.tl() + kv.second.br()) * 0.5f;
-                            float dist = cv::norm(center_new - center_old);
-                            if (dist < clipped.width * 2.0f && dist < min_dist) {
-                                min_dist = dist;
-                                dist_match_id = kv.first;
-                            }
-                        }
-                        if (dist_match_id != -1) matched_id = dist_match_id;
-                    }
-                    if (matched_id == -1) {
-                        matched_id = next_track_id++;
-                    }
-                    tracks[matched_id] = det.bbox;
-                    track_timestamps[matched_id] = now;
+            for (auto& det : dets) {
+                cv::Rect2f clipped = det.bbox & cv::Rect2f(0, 0, item->frame.cols, item->frame.rows);
+                if (clipped.width <= 20 || clipped.height <= 20) continue;
+                if (is_face_on_border(clipped, item->frame.cols, item->frame.rows)) continue;
+                det.bbox = clipped;
+                if (det.score >= opt.track_high) high_dets.push_back(det);
+                else if (det.score >= opt.track_low) low_dets.push_back(det);
+            }
 
-                    // quality = sharpness * pose * size
-                    cv::Rect box = clipped;
-                    cv::Mat roi = item->frame(box);
-                    float sharp = sharpness_score(roi);
-                    float pose_score = calculate_pose_score(det.kps);
-                    float pitch_deg = estimate_pitch_deg(det.kps);
-                    float pitch_score = std::clamp(1.0f - pitch_deg / std::max(1.0f, opt.max_pitch), 0.0f, 1.0f);
-                    float size_score = std::min(1.0f, std::min(box.width, box.height) / 112.0f);
-                    float quality = sharp * pose_score * pitch_score * (0.5f + size_score * 0.5f);
+            if (high_dets.empty() && low_dets.empty()) continue;
 
-                    float prev_best = best_scores.count(matched_id) ? best_scores[matched_id] : 0.0f;
-                    bool push = false;
-                    if (pose_score < 0.4f || pitch_deg > opt.max_pitch) {
-                        push = false;
-                    } else if (prev_best == 0.0f) {
-                        if (quality >= base_quality_thresh) push = true;
-                    } else if (quality > prev_best * 1.2f) {
-                        push = true;
-                    }
-                    if (push) {
-                        best_scores[matched_id] = quality;
-                        good_dets.push_back(det);
+            const auto ttl = std::chrono::milliseconds(opt.track_ttl_ms);
+            std::unordered_set<int> used;
+            used.reserve(tracks.size());
+
+            auto assign_track = [&](const FaceDetection& det) -> int {
+                int matched_id = -1;
+                float best_iou = 0.0f;
+                for (auto& kv : tracks) {
+                    int id = kv.first;
+                    if (used.find(id) != used.end()) continue;
+                    if (now - kv.second.last_seen > ttl) continue;
+                    float iou = iou_rect(det.bbox, kv.second.bbox);
+                    if (iou > opt.track_iou && iou > best_iou) {
+                        best_iou = iou;
+                        matched_id = id;
                     }
                 }
+                return matched_id;
+            };
 
-                // cleanup stale tracks
-                const auto stale_cut = now - std::chrono::seconds(2);
-                for (auto it = track_timestamps.begin(); it != track_timestamps.end(); ) {
-                    if (it->second < stale_cut) {
-                        int id = it->first;
-                        tracks.erase(id);
-                        best_scores.erase(id);
-                        it = track_timestamps.erase(it);
-                    } else {
-                        ++it;
-                    }
+            auto update_track = [&](int id, const FaceDetection& det) {
+                TrackState& st = tracks[id];
+                st.bbox = det.bbox;
+                st.kps = det.kps;
+                st.det_score = det.score;
+                st.last_seen = now;
+
+                cv::Rect box = det.bbox;
+                if (box.width <= 0 || box.height <= 0) return;
+                cv::Mat roi = item->frame(box);
+                float sharp = sharpness_score(roi);
+                float pose_score = calculate_pose_score(det.kps);
+                float pitch_deg = estimate_pitch_deg(det.kps);
+                float pitch_score = std::clamp(1.0f - pitch_deg / std::max(1.0f, opt.max_pitch), 0.0f, 1.0f);
+                float size_score = std::min(1.0f, std::min(box.width, box.height) / 112.0f);
+                float quality = sharp * pose_score * pitch_score * (0.5f + size_score * 0.5f);
+                bool eligible = (pose_score >= 0.4f && pitch_deg <= opt.max_pitch);
+                if (eligible && quality >= base_quality_thresh && quality > st.best_quality) {
+                    st.best_quality = quality;
+                    st.best_det = det;
+                    st.best_frame = item->frame.clone();
+                    st.best_frame_idx = item->idx;
+                    st.has_best = true;
                 }
+            };
 
-                if (!good_dets.empty()) {
-                    if (!opt.image_log_dir.empty()) {
-                        std::filesystem::create_directories(opt.image_log_dir);
-                        std::string fname = opt.image_log_dir + "/" + stream_name + "_f" + std::to_string(item->idx) + ".jpg";
-                        cv::imwrite(fname, item->frame);
+            for (auto& det : high_dets) {
+                int id = assign_track(det);
+                if (id == -1) {
+                    id = next_track_id++;
+                }
+                used.insert(id);
+                update_track(id, det);
+            }
+            for (auto& det : low_dets) {
+                int id = assign_track(det);
+                if (id != -1) {
+                    used.insert(id);
+                    update_track(id, det);
+                }
+            }
+
+            for (auto it = tracks.begin(); it != tracks.end(); ) {
+                if (now - it->second.last_seen > ttl) {
+                    if (it->second.has_best) {
+                        std::vector<FaceDetection> out;
+                        out.push_back(it->second.best_det);
+                        if (!opt.image_log_dir.empty()) {
+                            std::filesystem::create_directories(opt.image_log_dir);
+                            std::string fname = opt.image_log_dir + "/" + stream_name + "_t" +
+                                std::to_string(it->first) + "_f" + std::to_string(it->second.best_frame_idx) + ".jpg";
+                            cv::imwrite(fname, it->second.best_frame);
+                        }
+                        det_q.push_drop(DetItem{it->second.best_frame, std::move(out), it->second.best_frame_idx}, &dropped_det);
+                        detected.fetch_add(1, std::memory_order_relaxed);
+                        detected_total.fetch_add(1, std::memory_order_relaxed);
+                        kept_faces.fetch_add(1, std::memory_order_relaxed);
+                        kept_faces_total.fetch_add(1, std::memory_order_relaxed);
                     }
-                    det_q.push_drop(DetItem{item->frame, std::move(good_dets), item->idx}, &dropped_det);
-                    detected.fetch_add(1, std::memory_order_relaxed);
-                    detected_total.fetch_add(1, std::memory_order_relaxed);
-                    kept_faces.fetch_add(good_dets.size(), std::memory_order_relaxed);
-                    kept_faces_total.fetch_add(good_dets.size(), std::memory_order_relaxed);
+                    it = tracks.erase(it);
+                } else {
+                    ++it;
                 }
             }
         }
