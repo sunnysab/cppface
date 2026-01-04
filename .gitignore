@@ -1,0 +1,7 @@
+test-images/
+test-videos/
+models/
+cloned/
+faces/
+image-log/
+*.log
