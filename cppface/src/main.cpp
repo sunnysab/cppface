@@ -49,6 +49,7 @@ struct Options {
     bool use_clahe = true;
     double clahe_clip = 2.0;
     int clahe_grid = 8;
+    float max_pitch = 45.0f;
     std::string ipm_path;
     cv::Mat ipm_H;
     cv::Mat ipm_H_inv;
@@ -149,6 +150,20 @@ cv::Mat expanded_crop(const cv::Mat& frame, const cv::Rect2f& bbox, float scale 
     return frame(roi).clone();
 }
 
+cv::Rect expanded_rect(const cv::Rect2f& bbox, float scale, const cv::Size& size) {
+    cv::Rect2f rect = bbox;
+    float cx = rect.x + rect.width * 0.5f;
+    float cy = rect.y + rect.height * 0.5f;
+    float w = rect.width * scale;
+    float h = rect.height * scale;
+    cv::Rect roi(static_cast<int>(cx - w * 0.5f),
+                 static_cast<int>(cy - h * 0.5f),
+                 static_cast<int>(w),
+                 static_cast<int>(h));
+    roi &= cv::Rect(0, 0, size.width, size.height);
+    return roi;
+}
+
 float iou_rect(const cv::Rect2f& a, const cv::Rect2f& b) {
     float xx1 = std::max(a.x, b.x);
     float yy1 = std::max(a.y, b.y);
@@ -218,6 +233,8 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.clahe_clip = std::stod(argv[++i]);
         } else if (arg == "--clahe-grid" && need_value(arg)) {
             opt.clahe_grid = std::stoi(argv[++i]);
+        } else if (arg == "--max-pitch" && need_value(arg)) {
+            opt.max_pitch = std::stof(argv[++i]);
         } else if (arg == "--image-log" && need_value(arg)) {
             opt.image_log_dir = argv[++i];
         } else if (arg == "--log-file" && need_value(arg)) {
@@ -252,6 +269,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
                          "  --no-clahe          Disable CLAHE\n"
                          "  --clahe-clip VAL    CLAHE clip limit (default 2.0)\n"
                          "  --clahe-grid N      CLAHE grid size (default 8)\n"
+                         "  --max-pitch DEG     Skip recognition above this pitch (default 45)\n"
                          "  --ipm PATH          3x3 homography file for inverse perspective mapping\n"
                          "  --ipm-size WxH      Output size for IPM warp (default: input size)\n"
                          "  --pack NAME         Model pack: antelopev2 | buffalo_l (sets det/rec)\n"
@@ -549,12 +567,14 @@ void run_stream(const std::string& uri,
                     cv::Mat roi = item->frame(box);
                     float sharp = sharpness_score(roi);
                     float pose_score = calculate_pose_score(det.kps);
+                    float pitch_deg = estimate_pitch_deg(det.kps);
+                    float pitch_score = std::clamp(1.0f - pitch_deg / std::max(1.0f, opt.max_pitch), 0.0f, 1.0f);
                     float size_score = std::min(1.0f, std::min(box.width, box.height) / 112.0f);
-                    float quality = sharp * pose_score * (0.5f + size_score * 0.5f);
+                    float quality = sharp * pose_score * pitch_score * (0.5f + size_score * 0.5f);
 
                     float prev_best = best_scores.count(matched_id) ? best_scores[matched_id] : 0.0f;
                     bool push = false;
-                    if (pose_score < 0.4f) {
+                    if (pose_score < 0.4f || pitch_deg > opt.max_pitch) {
                         push = false;
                     } else if (prev_best == 0.0f) {
                         if (quality >= base_quality_thresh) push = true;
@@ -603,7 +623,26 @@ void run_stream(const std::string& uri,
             auto item = det_q.pop(stop_detect);
             if (!item) break;
             for (const auto& det : item->dets) {
-                cv::Mat aligned = align_face(item->frame, det.kps, 112);
+                float pitch_deg = estimate_pitch_deg(det.kps);
+                if (pitch_deg > opt.max_pitch) continue;
+                cv::Rect face_roi = expanded_rect(det.bbox, opt.face_scale, item->frame.size());
+                if (face_roi.width <= 0 || face_roi.height <= 0) continue;
+                cv::Mat face = item->frame(face_roi).clone();
+                std::array<cv::Point2f, 5> adj_kps = det.kps;
+                for (auto& p : adj_kps) {
+                    p.x -= static_cast<float>(face_roi.x);
+                    p.y -= static_cast<float>(face_roi.y);
+                }
+                cv::Mat enhanced = enhance_face_roi(
+                    face,
+                    opt.gamma,
+                    opt.gamma_thresh,
+                    opt.use_clahe,
+                    opt.clahe_clip,
+                    cv::Size(opt.clahe_grid, opt.clahe_grid));
+                if (enhanced.empty()) continue;
+                auto weights = landmark_weights_for_pitch(pitch_deg);
+                cv::Mat aligned = align_face_weighted(enhanced, adj_kps, weights, 112);
                 std::array<float, 512> feat{};
                 if (!engine.extract(aligned, feat)) continue;
                 auto [name, score] = gallery.query(feat, opt.match_thresh);
