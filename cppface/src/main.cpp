@@ -43,6 +43,12 @@ struct Options {
     std::string db_path = "faces/events.db";
     std::string image_log_dir = "image-log";
     std::string log_file = "monitor.log";
+    float face_scale = 1.3f;
+    float gamma = 0.6f;
+    float gamma_thresh = 110.0f;
+    bool use_clahe = true;
+    double clahe_clip = 2.0;
+    int clahe_grid = 8;
     std::string ipm_path;
     cv::Mat ipm_H;
     cv::Mat ipm_H_inv;
@@ -198,6 +204,20 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.dump_dir = argv[++i];
         } else if (arg == "--db" && need_value(arg)) {
             opt.db_path = argv[++i];
+        } else if (arg == "--face-scale" && need_value(arg)) {
+            opt.face_scale = std::stof(argv[++i]);
+        } else if (arg == "--gamma" && need_value(arg)) {
+            opt.gamma = std::stof(argv[++i]);
+        } else if (arg == "--gamma-thresh" && need_value(arg)) {
+            opt.gamma_thresh = std::stof(argv[++i]);
+        } else if (arg == "--clahe") {
+            opt.use_clahe = true;
+        } else if (arg == "--no-clahe") {
+            opt.use_clahe = false;
+        } else if (arg == "--clahe-clip" && need_value(arg)) {
+            opt.clahe_clip = std::stod(argv[++i]);
+        } else if (arg == "--clahe-grid" && need_value(arg)) {
+            opt.clahe_grid = std::stoi(argv[++i]);
         } else if (arg == "--image-log" && need_value(arg)) {
             opt.image_log_dir = argv[++i];
         } else if (arg == "--log-file" && need_value(arg)) {
@@ -225,6 +245,13 @@ bool parse_args(int argc, char** argv, Options& opt) {
                          "  --db PATH           SQLite database path (default faces/events.db)\n"
                          "  --image-log DIR     Save full frames with detections (default image-log)\n"
                          "  --log-file PATH     Also write logs to file (default monitor.log)\n"
+                         "  --face-scale FLOAT  Expand face crop ratio (default 1.3)\n"
+                         "  --gamma FLOAT       Gamma correction (default 0.6, 0 to disable)\n"
+                         "  --gamma-thresh VAL  Apply gamma when mean luma < VAL (default 110)\n"
+                         "  --clahe             Enable CLAHE (default on)\n"
+                         "  --no-clahe          Disable CLAHE\n"
+                         "  --clahe-clip VAL    CLAHE clip limit (default 2.0)\n"
+                         "  --clahe-grid N      CLAHE grid size (default 8)\n"
                          "  --ipm PATH          3x3 homography file for inverse perspective mapping\n"
                          "  --ipm-size WxH      Output size for IPM warp (default: input size)\n"
                          "  --pack NAME         Model pack: antelopev2 | buffalo_l (sets det/rec)\n"

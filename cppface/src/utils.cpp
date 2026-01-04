@@ -67,6 +67,55 @@ bool estimate_similarity_transform_weighted(const std::vector<cv::Point2f>& src,
 }
 } // namespace
 
+cv::Mat apply_gamma(const cv::Mat& bgr, float gamma) {
+    if (bgr.empty()) return {};
+    float inv = 1.0f / std::max(gamma, 1e-3f);
+    cv::Mat lut(1, 256, CV_8U);
+    for (int i = 0; i < 256; ++i) {
+        float v = std::pow(i / 255.0f, inv) * 255.0f;
+        lut.at<uchar>(i) = static_cast<uchar>(std::clamp(v, 0.0f, 255.0f));
+    }
+    cv::Mat out;
+    cv::LUT(bgr, lut, out);
+    return out;
+}
+
+cv::Mat apply_clahe_l(const cv::Mat& bgr, double clip_limit, const cv::Size& grid) {
+    if (bgr.empty()) return {};
+    cv::Mat lab;
+    cv::cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
+    std::vector<cv::Mat> channels;
+    cv::split(lab, channels);
+    auto clahe = cv::createCLAHE(clip_limit, grid);
+    clahe->apply(channels[0], channels[0]);
+    cv::merge(channels, lab);
+    cv::Mat out;
+    cv::cvtColor(lab, out, cv::COLOR_Lab2BGR);
+    return out;
+}
+
+cv::Mat enhance_face_roi(const cv::Mat& bgr,
+                         float gamma,
+                         float gamma_thresh,
+                         bool use_clahe,
+                         double clahe_clip,
+                         const cv::Size& clahe_grid) {
+    if (bgr.empty()) return {};
+    cv::Mat out = bgr;
+    if (gamma > 0.0f) {
+        cv::Mat gray;
+        cv::cvtColor(out, gray, cv::COLOR_BGR2GRAY);
+        double mean_luma = cv::mean(gray)[0];
+        if (mean_luma < gamma_thresh) {
+            out = apply_gamma(out, gamma);
+        }
+    }
+    if (use_clahe) {
+        out = apply_clahe_l(out, clahe_clip, clahe_grid);
+    }
+    return out;
+}
+
 cv::Mat align_face(const cv::Mat& frame,
                    const std::array<cv::Point2f, 5>& landmarks,
                    int output_size) {

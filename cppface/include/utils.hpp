@@ -32,6 +32,15 @@ void l2_normalize(std::array<float, 512>& feat);
 float cosine_similarity(const std::array<float, 512>& a,
                         const std::array<float, 512>& b);
 
+cv::Mat apply_gamma(const cv::Mat& bgr, float gamma);
+cv::Mat apply_clahe_l(const cv::Mat& bgr, double clip_limit, const cv::Size& grid);
+cv::Mat enhance_face_roi(const cv::Mat& bgr,
+                         float gamma,
+                         float gamma_thresh,
+                         bool use_clahe,
+                         double clahe_clip,
+                         const cv::Size& clahe_grid);
+
 float calculate_pose_score(const std::array<cv::Point2f, 5>& kps);
 float estimate_pitch_deg(const std::array<cv::Point2f, 5>& kps);
 std::array<float, 5> landmark_weights_for_pitch(float pitch_deg);
